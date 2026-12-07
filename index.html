@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Sổ tay</title>
+<meta name="theme-color" content="#fbfaf7">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="Sổ tay">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="icon" type="image/png" href="icons/icon-192.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+
+<section id="library" class="view">
+  <header class="libtop">
+    <div class="crumbs" id="crumbs">Sổ tay</div>
+    <div class="acts">
+      <button class="btn" id="newFolder">Thư mục mới</button>
+      <button class="btn pri" id="newNb">Sổ mới</button>
+    </div>
+  </header>
+  <div class="libbody">
+    <div class="grid" id="grid"></div>
+    <div class="empty" id="empty" hidden>
+      <p><b>Chưa có sổ nào ở đây.</b></p>
+      <p>Bấm <b>Sổ mới</b> để tạo cuốn sổ đầu tiên. Mọi thứ bạn viết được tự động lưu trên máy này.</p>
+    </div>
+  </div>
+</section>
+
+<section id="editor" class="view" hidden>
+  <div class="bar" id="ebar">
+    <div class="grp nav">
+      <button class="t" id="back" aria-label="Về thư viện" title="Về thư viện"><svg class="i" viewBox="0 0 24 24"><path d="M15 5 8 12l7 7"/></svg></button>
+      <div class="nbname"><b id="nbTitle">Sổ</b><small id="saveState">Đã lưu</small></div>
+    </div>
+    <div class="grp" id="pens"></div>
+    <div class="grp" id="erasers"></div>
+    <div class="grp">
+      <button class="t" id="undo" aria-label="Hoàn tác" title="Hoàn tác (chạm 2 ngón)"><svg class="i" viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg></button>
+      <button class="t" id="redo" aria-label="Làm lại" title="Làm lại"><svg class="i" viewBox="0 0 24 24"><path d="m15 14 5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/></svg></button>
+    </div>
+    <div class="grp end">
+      <span class="pg" id="pgInfo">1 / 1</span>
+      <button class="t" id="addPage" aria-label="Thêm trang" title="Thêm trang sau trang này"><svg class="i" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6z"/><path d="M12 10v7M8.5 13.5h7"/></svg></button>
+      <button class="t" id="paperBtn" aria-label="Mẫu giấy" title="Mẫu giấy"><svg class="i" viewBox="0 0 24 24"><path d="M5 3h14v18H5z"/><path d="M5 8h14M5 12h14M5 16h14M9 3v18"/></svg></button>
+      <button class="t" id="moreBtn" aria-label="Thêm tùy chọn" title="Thêm tùy chọn"><svg class="i" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/></svg></button>
+    </div>
+  </div>
+  <div class="viewport" id="viewport">
+    <div id="scroller"><div id="pages"></div></div>
+    <canvas id="live"></canvas>
+    <canvas id="pred"></canvas>
+  </div>
+</section>
+
+<div id="pop" hidden></div>
+<div id="modal" hidden></div>
+<div id="toast" role="status"></div>
+<script type="module" src="js/main.js"></script>
+</body>
+</html>

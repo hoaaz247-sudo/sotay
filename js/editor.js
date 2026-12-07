@@ -1,0 +1,550 @@
+// Trình viết: các trang A4 cuộn dọc, viết bằng bút, cuộn và phóng to bằng ngón tay, tự động lưu
+import { $, uid, esc, toast, modal, pop, closePop, clamp, justClosed } from './util.js';
+import { db } from './db.js';
+import { PAGE_W, PAGE_H, drawStroke, hits, roundPts } from './ink.js';
+import { recognize } from './shapes.js';
+import { pouch } from './pouch.js';
+import { paperHTML, bindPaper, paperStyle } from './paper.js';
+
+const scroller = $('scroller'), pagesEl = $('pages'), vp = $('viewport'), live = $('live'), pred = $('pred');
+const lx = live.getContext('2d', { desynchronized: true });
+const px = pred.getContext('2d', { desynchronized: true });
+const MAXPX = 16e6, ZMIN = 0.35, ZMAX = 3, GAP = 20;
+const canPred = typeof PointerEvent !== 'undefined' && 'getPredictedEvents' in PointerEvent.prototype;
+
+export const prefs = { id: 'prefs', fingerDraw: false, predict: true };
+let nb = null, pages = [], byEl = new Map(), z = 1, fit = true, dpr = 1, exitCb = null;
+let undoS = [], redoS = [], dirty = new Set(), saveT = 0;
+let act = null, pb = null, penActive = false, penUp = -1e9;
+
+/* ---------------- mở / đóng sổ ---------------- */
+export async function openNotebook(n, onExit) {
+  nb = n; exitCb = onExit;
+  undoS = []; redoS = []; updUndo();
+  $('nbTitle').textContent = nb.name;
+  setState('Đã lưu');
+  const data = await Promise.all(nb.pages.map(id => db.get('pages', id)));
+  pagesEl.innerHTML = ''; pages = []; byEl.clear();
+  data.forEach((d, i) => {
+    if (!d) d = { id: nb.pages[i], nb: nb.id, paper: { ...nb.paper }, strokes: [] };
+    pages.push(makePage(d));
+  });
+  for (const pg of pages) pagesEl.appendChild(pg.el);
+  $('editor').hidden = false;
+  sizeOverlay();
+  fit = true;
+  applyZoom(fitZoom());
+  scroller.scrollTop = 0; scroller.scrollLeft = 0;
+  updPageInfo();
+  pouch.tip();
+}
+
+async function exit() {
+  closePop();
+  await flush();
+  for (const pg of pages) { io.unobserve(pg.el); release(pg); }
+  pagesEl.innerHTML = ''; pages = []; byEl.clear();
+  $('editor').hidden = true;
+  if (exitCb) exitCb();
+}
+
+function makePage(d) {
+  const el = document.createElement('div');
+  el.className = 'page';
+  const pg = { d, el, cv: null, cx: null, rz: 0, k: 1 };
+  byEl.set(el, pg);
+  io.observe(el);
+  return pg;
+}
+
+/* ---------------- canvas của từng trang (chỉ giữ trang gần màn hình) ---------------- */
+const io = new IntersectionObserver(ents => {
+  for (const e of ents) {
+    const pg = byEl.get(e.target); if (!pg) continue;
+    if (e.isIntersecting) ensureCanvas(pg);
+    else if (!act || act.pg !== pg) release(pg);
+  }
+}, { root: scroller, rootMargin: '120% 0px' });
+
+function ensureCanvas(pg) {
+  if (!pg.cv) {
+    pg.cv = document.createElement('canvas');
+    pg.el.appendChild(pg.cv);
+    pg.cx = pg.cv.getContext('2d');
+  }
+  if (pg.rz !== z) { sizeCanvas(pg); renderPage(pg); }
+}
+function sizeCanvas(pg) {
+  const w = PAGE_W * z, h = PAGE_H * z;
+  const r = Math.min(dpr, Math.sqrt(MAXPX / (w * h)));
+  pg.cv.width = Math.round(w * r); pg.cv.height = Math.round(h * r);
+  pg.k = pg.cv.width / PAGE_W;
+  pg.cx.setTransform(pg.k, 0, 0, pg.k, 0, 0);
+  pg.rz = z;
+}
+function renderPage(pg) {
+  if (!pg.cx) return;
+  pg.cx.globalCompositeOperation = 'source-over';
+  pg.cx.clearRect(0, 0, PAGE_W, PAGE_H);
+  for (const s of pg.d.strokes) drawStroke(pg.cx, s);
+}
+function release(pg) {
+  if (!pg.cv) return;
+  pg.cv.width = pg.cv.height = 0;
+  pg.cv.remove();
+  pg.cv = pg.cx = null; pg.rz = 0;
+}
+const rq = new Set(); let rqId = 0;
+function queueRender(pg) {
+  rq.add(pg);
+  if (!rqId) rqId = requestAnimationFrame(() => { rqId = 0; for (const p of rq) renderPage(p); rq.clear(); });
+}
+
+/* ---------------- thu phóng ---------------- */
+function fitZoom() { return clamp((scroller.clientWidth - 2 * GAP) / PAGE_W, ZMIN, 1.6); }
+function applyZoom(nz) {
+  z = nz;
+  pagesEl.style.gap = pagesEl.style.paddingTop = (GAP * z).toFixed(1) + 'px';
+  pagesEl.style.padding = `${(GAP * z).toFixed(1)}px ${(GAP * z).toFixed(1)}px 120px`;
+  for (const pg of pages) {
+    pg.el.style.width = PAGE_W * z + 'px';
+    pg.el.style.height = PAGE_H * z + 'px';
+    paperStyle(pg.el, pg.d.paper, z);
+  }
+}
+// Giữ nguyên điểm nội dung dưới tâm cử chỉ khi đổi độ phóng
+function zoomAt(nz, cx, cy, base) {
+  applyZoom(nz);
+  scroller.scrollLeft = (base.sx + base.cx) * (nz / base.z) - cx;
+  scroller.scrollTop = (base.sy + base.cy) * (nz / base.z) - cy;
+}
+let settleT = 0;
+function settle() {
+  clearTimeout(settleT);
+  settleT = setTimeout(() => { for (const pg of pages) if (pg.cv && pg.rz !== z) { sizeCanvas(pg); renderPage(pg); } }, 120);
+}
+function zoomTo(nz) {
+  const w = scroller.clientWidth, h = scroller.clientHeight;
+  zoomAt(nz, w / 2, h / 2, { z, sx: scroller.scrollLeft, sy: scroller.scrollTop, cx: w / 2, cy: h / 2 });
+  settle();
+}
+
+function sizeOverlay() {
+  dpr = window.devicePixelRatio || 1;
+  const w = vp.clientWidth, h = vp.clientHeight;
+  for (const c of [live, pred]) { c.width = Math.round(w * dpr); c.height = Math.round(h * dpr); }
+}
+new ResizeObserver(() => {
+  if ($('editor').hidden) return;
+  const old = dpr;
+  sizeOverlay();
+  if (fit) applyZoom(fitZoom());
+  if (fit || old !== dpr) { for (const pg of pages) pg.rz = pg.rz && -1; settle(); }
+}).observe(vp);
+
+/* ---------------- viết ---------------- */
+function clearCtx(c) { c.save(); c.setTransform(1, 0, 0, 1, 0, 0); c.clearRect(0, 0, c.canvas.width, c.canvas.height); c.restore(); }
+function setup(c, s) {
+  c.lineCap = 'round'; c.lineJoin = 'round'; c.lineWidth = s.w;
+  c.globalCompositeOperation = s.t === 'erase' ? 'destination-out' : 'source-over';
+  c.strokeStyle = c.fillStyle = s.t === 'erase' ? '#000' : s.c;
+}
+function dot(c, x, y, w) { c.beginPath(); c.arc(x, y, w / 2, 0, 7); c.fill(); }
+// Đặt hệ toạ độ của lớp vẽ tạm trùng với toạ độ trang đang viết
+function overlayTo(pg) {
+  const pr = pg.el.getBoundingClientRect(), vr = vp.getBoundingClientRect();
+  const k = dpr * z;
+  for (const c of [lx, px]) c.setTransform(k, 0, 0, k, (pr.left - vr.left) * dpr, (pr.top - vr.top) * dpr);
+  return pr;
+}
+function clearPred() { if (pb) { px.clearRect(pb[0], pb[1], pb[2] - pb[0], pb[3] - pb[1]); pb = null; } }
+function markPred(x, y, r) {
+  if (!pb) pb = [x - r, y - r, x + r, y + r];
+  else { pb[0] = Math.min(pb[0], x - r); pb[1] = Math.min(pb[1], y - r); pb[2] = Math.max(pb[2], x + r); pb[3] = Math.max(pb[3], y + r); }
+}
+function cursor(x, y, r) {
+  clearPred();
+  px.save(); px.globalCompositeOperation = 'source-over';
+  px.beginPath(); px.arc(x, y, r, 0, 7); px.lineWidth = 1.2 / z; px.strokeStyle = '#7d8596'; px.stroke();
+  px.restore();
+  markPred(x, y, r + 3 / z);
+}
+
+scroller.addEventListener('pointerdown', e => {
+  if (e.pointerType === 'touch' && (!prefs.fingerDraw || gest.pts.size > 1)) return;
+  if (e.button > 0 || act) return;
+  const el = e.target.closest('.page'); if (!el) return;
+  const pg = byEl.get(el); if (!pg) return;
+  closePop(); stopMomentum();
+  if (e.pointerType === 'pen') { penActive = true; palmFromPen(); }
+  ensureCanvas(pg);
+  const tool = pouch.current();
+  const pr = overlayTo(pg);
+  const x = (e.clientX - pr.left) / z, y = (e.clientY - pr.top) / z;
+  act = { id: e.pointerId, type: e.pointerType, pg, pr, s: { t: tool.t, c: tool.c, w: tool.w, p: [x, y] },
+    last: [x, y], mid: [x, y], ax: e.clientX, ay: e.clientY, snap: null, holdT: 0, before: pg.d.strokes.slice(), changed: false };
+  try { scroller.setPointerCapture(e.pointerId); } catch (_) { /* không sao */ }
+  live.classList.toggle('hl', tool.t === 'hl');
+  const s = act.s;
+  if (s.t === 'eraseS') { cursor(x, y, s.w); eraseAt(x, y); return; }
+  if (s.t === 'erase') { setup(pg.cx, s); dot(pg.cx, x, y, s.w); act.changed = true; cursor(x, y, s.w / 2); return; }
+  setup(lx, s); setup(px, s);
+  if (s.t !== 'line') dot(lx, x, y, s.w);
+  armHold();
+});
+
+scroller.addEventListener('pointermove', e => {
+  if (!act || e.pointerId !== act.id) return;
+  const list = (e.getCoalescedEvents && e.getCoalescedEvents()) || [];
+  const pr = act.pr;
+  for (const ev of (list.length ? list : [e])) addPt((ev.clientX - pr.left) / z, (ev.clientY - pr.top) / z);
+  const s = act.s, cx = (e.clientX - pr.left) / z, cy = (e.clientY - pr.top) / z;
+  if (Math.hypot(e.clientX - act.ax, e.clientY - act.ay) > 4) { act.ax = e.clientX; act.ay = e.clientY; if (!act.snap) armHold(); }
+  if (s.t === 'eraseS') { cursor(cx, cy, s.w); return; }
+  if (s.t === 'erase') { cursor(cx, cy, s.w / 2); return; }
+  if (s.t === 'line' || act.snap === 'line') { clearCtx(lx); lineSeg(lx, s.p); return; }
+  if (act.snap || s.t === 'hl') return;
+  // Đuôi nét: nối trung điểm cuối tới đầu bút, cộng các điểm dự đoán
+  clearPred();
+  px.beginPath(); px.moveTo(act.mid[0], act.mid[1]); px.lineTo(act.last[0], act.last[1]);
+  markPred(act.mid[0], act.mid[1], s.w); markPred(act.last[0], act.last[1], s.w);
+  if (prefs.predict && canPred) {
+    for (const p of e.getPredictedEvents()) {
+      const qx = (p.clientX - pr.left) / z, qy = (p.clientY - pr.top) / z;
+      px.lineTo(qx, qy); markPred(qx, qy, s.w);
+    }
+  }
+  px.stroke();
+});
+
+function lineSeg(c, p) { if (p.length < 4) return; c.beginPath(); c.moveTo(p[0], p[1]); c.lineTo(p[2], p[3]); c.stroke(); }
+
+function addPt(x, y) {
+  const a = act, s = a.s;
+  if (s.t === 'eraseS') { eraseAt(x, y); return; }
+  if ((x - a.last[0]) ** 2 + (y - a.last[1]) ** 2 < (0.35 / z) ** 2) return;
+  if (s.t === 'line' || a.snap === 'line') { s.p = [s.p[0], s.p[1], x, y]; a.last = [x, y]; return; }
+  if (a.snap) return;
+  s.p.push(x, y);
+  const [ax, ay] = a.last, mx = (ax + x) / 2, my = (ay + y) / 2, c = s.t === 'erase' ? a.pg.cx : lx;
+  c.beginPath(); c.moveTo(a.mid[0], a.mid[1]); c.quadraticCurveTo(ax, ay, mx, my); c.stroke();
+  a.mid = [mx, my]; a.last = [x, y];
+}
+
+function armHold() {
+  if (!act) return;
+  clearTimeout(act.holdT);
+  if (act.s.t === 'pen' || act.s.t === 'hl') act.holdT = setTimeout(trySnap, 480);
+}
+function trySnap() {
+  if (!act || act.snap) return;
+  const sh = recognize(act.s.p); if (!sh) return;
+  act.snap = sh.kind; act.s.p = sh.p;
+  if (sh.kind === 'line') act.last = [sh.p[2], sh.p[3]];
+  clearCtx(lx); clearCtx(px); pb = null;
+  drawStroke(lx, { ...act.s, t: 'pen' });
+}
+
+function eraseAt(x, y) {
+  const a = act, st = a.pg.d.strokes, r = a.s.w;
+  let hit = false;
+  for (let k = st.length - 1; k >= 0; k--) {
+    if (st[k].t !== 'erase' && hits(st[k], x, y, r)) { st.splice(k, 1); hit = true; }
+  }
+  if (hit) { a.changed = true; queueRender(a.pg); }
+}
+
+function end(e) {
+  if (!act || e.pointerId !== act.id) return;
+  const a = act; act = null;
+  clearTimeout(a.holdT);
+  if (a.type === 'pen') { penActive = false; penUp = performance.now(); }
+  clearPred(); clearCtx(lx); clearCtx(px); pb = null;
+  const pg = a.pg, s = a.s;
+  if (pg.cx) pg.cx.globalCompositeOperation = 'source-over';
+  if (s.t === 'eraseS') { if (a.changed) { pushUndo(pg, a.before); markDirty(pg); } return; }
+  if (s.t === 'line' && s.p.length < 4) return;
+  roundPts(s.p);
+  pg.d.strokes.push(s);
+  pushUndo(pg, a.before);
+  if (s.t === 'erase') renderPage(pg); else if (pg.cx) drawStroke(pg.cx, s);
+  markDirty(pg);
+}
+scroller.addEventListener('pointerup', end);
+scroller.addEventListener('pointercancel', end);
+
+function cancelStroke() {
+  if (!act) return;
+  const a = act; act = null;
+  clearTimeout(a.holdT);
+  clearCtx(lx); clearCtx(px); pb = null;
+  if (a.s.t === 'erase' || a.s.t === 'eraseS') { a.pg.d.strokes = a.before; renderPage(a.pg); }
+}
+
+/* ---------------- ngón tay: cuộn, phóng to, chạm 2 ngón hoàn tác ---------------- */
+const gest = { pts: new Map(), palm: new Set(), mode: null, max: 0, t0: 0, moved: false, panning: false, s0: null };
+const PAN_SLOP = 10;   // ngón tay phải trượt quá 10 px mới bắt đầu cuộn: lòng bàn tay đặt xuống không làm trôi giấy
+
+// Bút chạm giấy: mọi ngón đang chạm đều là lòng bàn tay; nếu chúng vừa làm trôi giấy thì kéo giấy về chỗ cũ
+function palmFromPen() {
+  if (!gest.pts.size) return;
+  for (const id of gest.pts.keys()) gest.palm.add(id);
+  gest.pts.clear();
+  // Tay vẫn đặt trên màn hình lúc bút chạm giấy: đó là lòng bàn tay, trả trang về độ phóng và vị trí lúc tay vừa đặt xuống
+  if (gest.s0) {
+    if (gest.s0.z !== z) { applyZoom(gest.s0.z); settle(); }
+    scroller.scrollLeft = gest.s0.x; scroller.scrollTop = gest.s0.y;
+  }
+  if (gest.mode === 'pinch') settle();
+  gest.mode = null; gest.max = 0; gest.panning = false; gest.pinching = false; gest.s0 = null;
+}
+
+scroller.addEventListener('touchstart', e => {
+  e.preventDefault();
+  const now = performance.now();
+  for (const t of e.changedTouches) {
+    if (t.touchType === 'stylus') continue;
+    // Chạm khi đang viết hoặc ngay sau khi nhấc bút: coi là lòng bàn tay
+    if (penActive || now - penUp < 800) { gest.palm.add(t.identifier); continue; }
+    gest.pts.set(t.identifier, { x: t.clientX, y: t.clientY, sx: t.clientX, sy: t.clientY });
+  }
+  const n = gest.pts.size; if (!n) return;
+  if (!gest.max) { gest.t0 = now; gest.moved = false; gest.s0 = { x: scroller.scrollLeft, y: scroller.scrollTop, z }; }
+  stopMomentum();
+  gest.max = Math.max(gest.max, n);
+  if (n >= 2) { if (act && act.type === 'touch') cancelStroke(); if (gest.mode !== 'pinch') gest.pinching = false; startPinch(); }
+  else if (!prefs.fingerDraw) startPan(now);
+}, { passive: false });
+
+function two() { const [a, b] = [...gest.pts.values()]; return [a, b]; }
+function startPan(now) {
+  const p = gest.pts.values().next().value;
+  Object.assign(gest, { mode: 'pan', lx: p.x, ly: p.y, lt: now, vx: 0, vy: 0, panning: gest.panning && gest.moved });
+}
+function startPinch() {
+  const [a, b] = two(), r = scroller.getBoundingClientRect();
+  gest.mode = 'pinch';
+  gest.d0 = Math.max(10, Math.hypot(a.x - b.x, a.y - b.y));
+  gest.base = { z, sx: scroller.scrollLeft, sy: scroller.scrollTop, cx: (a.x + b.x) / 2 - r.left, cy: (a.y + b.y) / 2 - r.top };
+}
+
+scroller.addEventListener('touchmove', e => {
+  e.preventDefault();
+  let any = false;
+  for (const t of e.changedTouches) {
+    const p = gest.pts.get(t.identifier); if (!p) continue;
+    p.x = t.clientX; p.y = t.clientY; any = true;
+    if (Math.hypot(p.x - p.sx, p.y - p.sy) > 10) gest.moved = true;
+  }
+  if (!any) return;
+  if (gest.mode === 'pan' && gest.pts.size === 1) {
+    const p = gest.pts.values().next().value, now = performance.now();
+    if (!gest.panning) {
+      if (Math.hypot(p.x - p.sx, p.y - p.sy) < PAN_SLOP) return;
+      gest.panning = true; gest.lx = p.x; gest.ly = p.y; gest.lt = now;
+      return;
+    }
+    const dx = p.x - gest.lx, dy = p.y - gest.ly, dt = Math.max(1, now - gest.lt);
+    scroller.scrollLeft -= dx; scroller.scrollTop -= dy;
+    gest.vx = 0.7 * (dx / dt) + 0.3 * gest.vx; gest.vy = 0.7 * (dy / dt) + 0.3 * gest.vy;
+    gest.lx = p.x; gest.ly = p.y; gest.lt = now;
+  } else if (gest.mode === 'pinch' && gest.pts.size >= 2) {
+    const [a, b] = two(), r = scroller.getBoundingClientRect();
+    const d = Math.hypot(a.x - b.x, a.y - b.y), cx = (a.x + b.x) / 2 - r.left, cy = (a.y + b.y) / 2 - r.top;
+    if (!gest.pinching) {
+      // Lòng bàn tay xê dịch nhẹ không được tính là chụm: cần đổi khoảng cách >12% hoặc dời tâm >28 px,
+      // và gần gấp đôi ngưỡng đó trong 3 giây sau khi vừa viết
+      const recent = performance.now() - penUp < 3000;
+      if (Math.abs(Math.log(d / gest.d0)) < (recent ? 0.22 : 0.12) && Math.hypot(cx - gest.base.cx, cy - gest.base.cy) < (recent ? 48 : 28)) return;
+      gest.pinching = true;
+      startPinch();   // lấy mốc mới để không bị giật
+      return;
+    }
+    fit = false;
+    zoomAt(clamp(gest.base.z * d / gest.d0, ZMIN, ZMAX), cx, cy, gest.base);
+  }
+}, { passive: false });
+
+function touchEnd(e) {
+  for (const t of e.changedTouches) { gest.pts.delete(t.identifier); gest.palm.delete(t.identifier); }
+  const n = gest.pts.size, now = performance.now();
+  if (n === 0 && gest.max) {
+    if (!gest.moved && e.type === 'touchend' && now - gest.t0 < 320 && gest.max === 2) undo();
+    if (gest.mode === 'pan' && gest.panning && now - gest.lt < 80) startMomentum(gest.vx, gest.vy);
+    if (gest.mode === 'pinch') settle();
+    gest.mode = null; gest.max = 0; gest.panning = false; gest.pinching = false; gest.s0 = null;
+  } else if (n === 1 && gest.mode === 'pinch') {
+    settle();
+    if (!prefs.fingerDraw) startPan(now); else gest.mode = null;
+  } else if (n >= 2) startPinch();
+}
+scroller.addEventListener('touchend', touchEnd);
+scroller.addEventListener('touchcancel', touchEnd);
+
+let mom = 0;
+function startMomentum(vx, vy) {
+  if (Math.hypot(vx, vy) < 0.15) return;
+  let last = performance.now();
+  const step = now => {
+    const dt = now - last; last = now;
+    scroller.scrollLeft -= vx * dt; scroller.scrollTop -= vy * dt;
+    const f = Math.pow(0.95, dt / 16); vx *= f; vy *= f;
+    mom = Math.hypot(vx, vy) > 0.02 ? requestAnimationFrame(step) : 0;
+  };
+  mom = requestAnimationFrame(step);
+}
+function stopMomentum() { if (mom) cancelAnimationFrame(mom); mom = 0; }
+
+// Máy tính: Ctrl + lăn chuột (hoặc chụm trên touchpad) để phóng to
+scroller.addEventListener('wheel', e => {
+  if (!e.ctrlKey) return;
+  e.preventDefault();
+  const r = scroller.getBoundingClientRect(), cx = e.clientX - r.left, cy = e.clientY - r.top;
+  fit = false;
+  zoomAt(clamp(z * Math.exp(-e.deltaY * 0.01), ZMIN, ZMAX), cx, cy, { z, sx: scroller.scrollLeft, sy: scroller.scrollTop, cx, cy });
+  settle();
+}, { passive: false });
+document.addEventListener('gesturestart', e => e.preventDefault());
+
+/* ---------------- hoàn tác ---------------- */
+function pushUndo(pg, before) {
+  undoS.push({ pg, before });
+  if (undoS.length > 300) undoS.shift();
+  redoS.length = 0; updUndo();
+}
+function undo() {
+  const u = undoS.pop(); if (!u) return;
+  redoS.push({ pg: u.pg, before: u.pg.d.strokes });
+  u.pg.d.strokes = u.before; renderPage(u.pg); markDirty(u.pg); updUndo(); toast('Hoàn tác');
+}
+function redo() {
+  const u = redoS.pop(); if (!u) return;
+  undoS.push({ pg: u.pg, before: u.pg.d.strokes });
+  u.pg.d.strokes = u.before; renderPage(u.pg); markDirty(u.pg); updUndo(); toast('Làm lại');
+}
+function updUndo() { $('undo').disabled = !undoS.length; $('redo').disabled = !redoS.length; }
+
+/* ---------------- tự động lưu ---------------- */
+function setState(t) { $('saveState').textContent = t; }
+function markDirty(pg) { dirty.add(pg); setState('Đang lưu…'); clearTimeout(saveT); saveT = setTimeout(flush, 700); }
+async function flush() {
+  clearTimeout(saveT);
+  if (!dirty.size || !nb) return;
+  const list = [...dirty]; dirty.clear();
+  try {
+    await db.putMany('pages', list.map(p => p.d));
+    nb.updated = Date.now();
+    await db.put('notebooks', nb);
+    setState('Đã lưu');
+  } catch (err) {
+    console.error(err);
+    for (const p of list) dirty.add(p);
+    setState('Chưa lưu được!');
+  }
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flush(); });
+window.addEventListener('pagehide', flush);
+
+/* ---------------- trang ---------------- */
+function curIndex() {
+  const mid = scroller.scrollTop + scroller.clientHeight / 2;
+  let i = 0;
+  for (let k = 0; k < pages.length; k++) if (pages[k].el.offsetTop <= mid) i = k;
+  return i;
+}
+let piq = 0;
+function updPageInfo() { $('pgInfo').textContent = `${curIndex() + 1} / ${pages.length}`; }
+scroller.addEventListener('scroll', () => { if (!piq) piq = requestAnimationFrame(() => { piq = 0; updPageInfo(); }); });
+
+async function addPage() {
+  const i = curIndex(), src = pages[i];
+  const d = { id: uid(), nb: nb.id, paper: { ...(src ? src.d.paper : nb.paper) }, strokes: [] };
+  const pg = makePage(d);
+  pages.splice(i + 1, 0, pg);
+  nb.pages.splice(i + 1, 0, d.id);
+  pagesEl.insertBefore(pg.el, src ? src.el.nextSibling : null);
+  applyZoom(z);
+  await db.put('pages', d);
+  markDirty(pg);
+  scroller.scrollTo({ top: pg.el.offsetTop - GAP * z, behavior: 'smooth' });
+  toast(`Đã thêm trang ${i + 2}`);
+}
+
+async function deletePage() {
+  if (pages.length < 2) { toast('Sổ cần ít nhất 1 trang'); return; }
+  const i = curIndex(), pg = pages[i];
+  const ok = await modal({ title: `Xóa trang ${i + 1}?`, body: '<p>Xóa rồi thì không lấy lại được.</p>', ok: 'Xóa trang', danger: true });
+  if (!ok) return;
+  io.unobserve(pg.el); release(pg); pg.el.remove(); byEl.delete(pg.el);
+  pages.splice(i, 1); nb.pages.splice(i, 1);
+  undoS = undoS.filter(u => u.pg !== pg); redoS = redoS.filter(u => u.pg !== pg); updUndo();
+  dirty.delete(pg);
+  await db.del('pages', pg.d.id);
+  nb.updated = Date.now(); await db.put('notebooks', nb);
+  updPageInfo(); toast('Đã xóa trang');
+}
+
+/* ---------------- thanh công cụ ---------------- */
+$('back').onclick = exit;
+$('undo').onclick = undo;
+$('redo').onclick = redo;
+$('addPage').onclick = addPage;
+
+$('paperBtn').onclick = e => {
+  if (justClosed('paper')) return;
+  const pg = pages[curIndex()]; if (!pg) return;
+  const p = { ...pg.d.paper };
+  pop(e.currentTarget, `<div style="width:min(330px,calc(100vw - 48px))">${paperHTML(p)}
+<div class="prow"><button class="btn" data-all>Áp dụng cho cả sổ</button><button class="btn pri" data-ok>Xong</button></div></div>`, el => {
+    bindPaper(el, p, () => { pg.d.paper = { ...p }; nb.paper = { ...p }; paperStyle(pg.el, p, z); markDirty(pg); });
+    el.querySelector('[data-ok]').onclick = closePop;
+    el.querySelector('[data-all]').onclick = () => {
+      for (const q of pages) { q.d.paper = { ...p }; paperStyle(q.el, p, z); markDirty(q); }
+      nb.paper = { ...p }; closePop(); toast('Đã áp dụng cho mọi trang');
+    };
+  }, 'paper');
+};
+
+$('moreBtn').onclick = e => {
+  if (justClosed('more')) return;
+  const on = v => v ? 'Bật' : 'Tắt';
+  pop(e.currentTarget, `<div class="menu">
+<button data-m="fit">Vừa khít chiều ngang</button>
+<button data-m="zin">Phóng to <small>${Math.round(z * 100)}%</small></button>
+<button data-m="zout">Thu nhỏ</button><hr>
+<button data-m="finger">Ngón tay cũng viết được <small>${on(prefs.fingerDraw)}</small></button>
+<button data-m="pred" ${canPred ? '' : 'disabled'}>Dự đoán nét (bù độ trễ) <small>${canPred ? on(prefs.predict) : 'Không hỗ trợ'}</small></button><hr>
+<button data-m="rename">Đổi tên sổ</button>
+<button class="danger" data-m="delpage">Xóa trang này</button></div>`, el => {
+    el.onclick = ev => {
+      const m = ev.target.closest('[data-m]')?.dataset.m; if (!m) return;
+      closePop();
+      if (m === 'fit') { fit = true; zoomTo(fitZoom()); }
+      else if (m === 'zin') { fit = false; zoomTo(clamp(z * 1.25, ZMIN, ZMAX)); }
+      else if (m === 'zout') { fit = false; zoomTo(clamp(z / 1.25, ZMIN, ZMAX)); }
+      else if (m === 'finger') { prefs.fingerDraw = !prefs.fingerDraw; savePrefs(); toast(prefs.fingerDraw ? 'Ngón tay viết được; cuộn bằng 2 ngón' : 'Chỉ bút mới viết; ngón tay để cuộn'); }
+      else if (m === 'pred') { prefs.predict = !prefs.predict; savePrefs(); }
+      else if (m === 'rename') renameNb();
+      else if (m === 'delpage') deletePage();
+    };
+  }, 'more');
+};
+
+async function renameNb() {
+  const v = await modal({ title: 'Đổi tên sổ', ok: 'Lưu', body: `<label class="field"><span>Tên</span><input type="text" id="fName" value="${esc(nb.name)}" maxlength="80"></label>`, bind: b => () => b.querySelector('#fName').value.trim() });
+  if (!v) return;
+  nb.name = v; $('nbTitle').textContent = v;
+  nb.updated = Date.now(); await db.put('notebooks', nb);
+}
+
+function savePrefs() { db.put('settings', prefs).catch(() => {}); }
+export async function loadPrefs() {
+  try { const p = await db.get('settings', 'prefs'); if (p) Object.assign(prefs, p); } catch (_) { /* mặc định */ }
+}
+
+document.addEventListener('keydown', e => {
+  if ($('editor').hidden || !$('modal').hidden || e.target.tagName === 'INPUT') return;
+  const mod = e.ctrlKey || e.metaKey;
+  if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? redo() : undo(); }
+  else if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); }
+});
