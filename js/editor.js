@@ -1,6 +1,7 @@
 // Trình viết: các trang A4 cuộn dọc, viết bằng bút, cuộn và phóng to bằng ngón tay, tự động lưu
 import { $, uid, esc, toast, modal, pop, closePop, clamp, justClosed } from './util.js';
-import { db } from './db.js';
+import { db, tomb } from './db.js';
+import { exportPDF, shareFile } from './export.js';
 import { PAGE_W, PAGE_H, drawStroke, hits, roundPts } from './ink.js';
 import { recognize } from './shapes.js';
 import { pouch } from './pouch.js';
@@ -487,6 +488,8 @@ async function flush() {
   clearTimeout(saveT);
   if (!dirty.size || !nb) return;
   const list = [...dirty]; dirty.clear();
+  const now = Date.now();
+  for (const p of list) p.d.u = now;
   try {
     await db.putMany('pages', list.map(p => p.d));
     nb.updated = Date.now();
@@ -530,7 +533,7 @@ async function insertPages(list) {
 async function addPage() {
   const src = pages[curIndex()];
   const paper = src && !src.d.bg ? src.d.paper : nb.paper;
-  const n = await insertPages([{ id: uid(), nb: nb.id, paper: { ...paper }, strokes: [], items: [] }]);
+  const n = await insertPages([{ id: uid(), nb: nb.id, u: Date.now(), paper: { ...paper }, strokes: [], items: [] }]);
   toast(`Đã thêm trang ${n}`);
 }
 async function insertFiles() {
@@ -596,6 +599,7 @@ async function deletePage() {
   pages.splice(i, 1); nb.pages.splice(i, 1);
   undoS = undoS.filter(u => u.pg !== pg); redoS = redoS.filter(u => u.pg !== pg); updUndo();
   dirty.delete(pg);
+  await tomb([pg.d.id]);
   await db.del('pages', pg.d.id);
   nb.updated = Date.now(); await db.put('notebooks', nb);
   updPageInfo(); toast('Đã xóa trang');
@@ -643,6 +647,8 @@ $('moreBtn').onclick = e => {
 <button data-m="zout">Thu nhỏ</button><hr>
 <button data-m="finger">Ngón tay cũng viết được <small>${on(prefs.fingerDraw)}</small></button>
 <button data-m="pred" ${canPred ? '' : 'disabled'}>Dự đoán nét (bù độ trễ) <small>${canPred ? on(prefs.predict) : 'Không hỗ trợ'}</small></button><hr>
+<button data-m="xpage">Xuất trang này ra PDF</button>
+<button data-m="xall">Xuất cả sổ ra PDF <small>${pages.length} trang</small></button><hr>
 <button data-m="rename">Đổi tên sổ</button>
 <button class="danger" data-m="delpage">Xóa trang này</button></div>`, el => {
     el.onclick = ev => {
@@ -655,9 +661,28 @@ $('moreBtn').onclick = e => {
       else if (m === 'pred') { prefs.predict = !prefs.predict; savePrefs(); }
       else if (m === 'rename') renameNb();
       else if (m === 'delpage') deletePage();
+      else if (m === 'xpage') doExport([pages[curIndex()]], `${nb.name} - trang ${curIndex() + 1}`);
+      else if (m === 'xall') doExport(pages, nb.name);
     };
   }, 'more');
 };
+
+let exporting = false;
+async function doExport(list, name) {
+  if (exporting || !list.length) return;
+  exporting = true;
+  await flush();
+  toast('Đang tạo PDF…');
+  try {
+    const file = await exportPDF(list.map(p => p.d), name, i => toast(`Đang tạo PDF… ${i} / ${list.length} trang`));
+    // Chia sẻ cần một lần bấm mới của người dùng
+    const ok = await modal({ title: 'PDF đã sẵn sàng', ok: 'Chia sẻ / Lưu', body: `<p><b>${esc(file.name)}</b><br>${list.length} trang · ${(file.size / 1048576).toFixed(1)} MB</p><p>Chọn <b>Lưu vào Tệp</b> để giữ trên máy, hoặc gửi qua ứng dụng khác.</p>` });
+    if (ok) await shareFile(file);
+  } catch (err) {
+    console.error(err);
+    toast('Không tạo được PDF. Lần đầu cần có mạng');
+  } finally { exporting = false; }
+}
 
 async function renameNb() {
   const v = await modal({ title: 'Đổi tên sổ', ok: 'Lưu', body: `<label class="field"><span>Tên</span><input type="text" id="fName" value="${esc(nb.name)}" maxlength="80"></label>`, bind: b => () => b.querySelector('#fName').value.trim() });

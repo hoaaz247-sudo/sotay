@@ -28,7 +28,8 @@ function run(store, mode, fn) {
   }));
 }
 
-export const db = {
+// raw: ghi thẳng, không báo thay đổi (dùng khi đồng bộ ghi dữ liệu từ Drive về)
+export const raw = {
   ready: () => open(),
   all: s => run(s, 'readonly', st => st.getAll()),
   get: (s, id) => run(s, 'readonly', st => st.get(id)),
@@ -37,3 +38,25 @@ export const db = {
   del: (s, id) => run(s, 'readwrite', st => { st.delete(id); }),
   delMany: (s, ids) => run(s, 'readwrite', st => { for (const i of ids) st.delete(i); }),
 };
+
+// Báo cho phần đồng bộ biết dữ liệu vừa đổi
+const changed = (s) => { if (s !== 'settings') document.dispatchEvent(new Event('sotay-change')); };
+const wrap = fn => (s, ...a) => fn(s, ...a).then(r => { changed(s); return r; });
+export const db = {
+  ...raw,
+  put: wrap(raw.put), putMany: wrap(raw.putMany), del: wrap(raw.del), delMany: wrap(raw.delMany),
+};
+
+// Ghi dấu mục đã xóa để máy khác cũng xóa theo khi đồng bộ
+let tq = Promise.resolve();
+export function tomb(ids) {
+  ids = ids.filter(Boolean);
+  if (!ids.length) return tq;
+  tq = tq.then(async () => {
+    const t = (await raw.get('settings', 'tomb')) || { id: 'tomb', m: {} };
+    const now = Date.now();
+    for (const i of ids) t.m[i] = now;
+    await raw.put('settings', t);
+  }).catch(e => console.error(e));
+  return tq;
+}

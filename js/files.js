@@ -64,7 +64,7 @@ function imgSize(blob) {
 }
 
 function mk(nb, w, h, bg) {
-  return { id: uid(), nb, w: PAGE_W, h: Math.round(PAGE_W * h / w), paper: { tpl: 'plain', gap: 8, mar: 20 }, bg, strokes: [], items: [] };
+  return { id: uid(), nb, u: Date.now(), w: PAGE_W, h: Math.round(PAGE_W * h / w), paper: { tpl: 'plain', gap: 8, mar: 20 }, bg, strokes: [], items: [] };
 }
 
 export const isImportable = f => f.type === 'application/pdf' || /\.pdf$/i.test(f.name) || f.type.startsWith('image/');

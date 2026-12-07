@@ -1,6 +1,6 @@
 // Thư viện: thư mục và sổ
 import { $, uid, esc, toast, modal, pop, closePop, fmtDate, justClosed } from './util.js';
-import { db } from './db.js';
+import { db, tomb } from './db.js';
 import { DEFAULT_PAPER, paperHTML, bindPaper, paperStyle } from './paper.js';
 import { importFiles, pickFiles } from './files.js';
 
@@ -81,7 +81,7 @@ async function newNotebook() {
   });
   if (v === null) return;
   const now = Date.now();
-  const page = { id: uid(), paper: { ...st.paper }, strokes: [] };
+  const page = { id: uid(), u: now, paper: { ...st.paper }, strokes: [], items: [] };
   const nb = { id: uid(), name: v || 'Sổ không tên', color: st.color, folderId: cur, paper: { ...st.paper }, pages: [page.id], created: now, updated: now };
   page.nb = nb.id;
   await db.put('pages', page);
@@ -122,7 +122,7 @@ async function newFolder() {
     bind: box => { bindSwatches(box, c => color = c); return () => box.querySelector('#fName').value.trim(); },
   });
   if (v === null) return;
-  const f = { id: uid(), name: v || 'Thư mục mới', color, created: Date.now() };
+  const f = { id: uid(), name: v || 'Thư mục mới', color, created: Date.now(), updated: Date.now() };
   await db.put('folders', f);
   folders.push(f);
   render();
@@ -135,7 +135,7 @@ async function rename(kind, obj, title) {
     bind: box => () => box.querySelector('#fName').value.trim(),
   });
   if (!v) return;
-  obj.name = v;
+  obj.name = v; obj.updated = Date.now();
   await db.put(kind, obj);
   render();
 }
@@ -155,11 +155,12 @@ ${others.map(f => `<button data-m="mv:${f.id}">Chuyển vào “${esc(f.name)}�
       if (m === 'rename') rename('notebooks', nb, 'Đổi tên sổ');
       else if (m === 'color') pickColor(nb);
       else if (m === 'out' || m.startsWith('mv:')) {
-        nb.folderId = m === 'out' ? null : m.slice(3);
+        nb.folderId = m === 'out' ? null : m.slice(3); nb.updated = Date.now();
         await db.put('notebooks', nb); render(); toast('Đã chuyển sổ');
       } else if (m === 'del') {
         const ok = await modal({ title: `Xóa sổ “${nb.name}”?`, body: `<p>Sổ có ${nb.pages.length} trang. Xóa rồi thì không lấy lại được.</p>`, ok: 'Xóa sổ', danger: true });
         if (!ok) return;
+        await tomb([nb.id, ...nb.pages, ...(nb.files || [])]);
         await db.delMany('pages', nb.pages);
         if (nb.files && nb.files.length) await db.delMany('files', nb.files);
         await db.del('notebooks', nb.id);
@@ -173,7 +174,7 @@ async function pickColor(nb) {
   let c = nb.color;
   const ok = await modal({ title: 'Màu bìa', ok: 'Lưu', body: swatches(c), bind: box => { bindSwatches(box, x => c = x); return () => true; } });
   if (!ok) return;
-  nb.color = c; await db.put('notebooks', nb); render();
+  nb.color = c; nb.updated = Date.now(); await db.put('notebooks', nb); render();
 }
 
 function folderMenu(anchor, f) {
@@ -186,8 +187,10 @@ function folderMenu(anchor, f) {
         const inside = nbs.filter(n => n.folderId === f.id);
         const ok = await modal({ title: `Xóa thư mục “${f.name}”?`, body: `<p>${inside.length ? `${inside.length} sổ bên trong sẽ được đưa ra ngoài, không bị xóa.` : 'Thư mục đang trống.'}</p>`, ok: 'Xóa thư mục', danger: true });
         if (!ok) return;
-        for (const n of inside) n.folderId = null;
+        const now = Date.now();
+        for (const n of inside) { n.folderId = null; n.updated = now; }
         if (inside.length) await db.putMany('notebooks', inside);
+        await tomb([f.id]);
         await db.del('folders', f.id);
         folders = folders.filter(x => x !== f); render();
       }
