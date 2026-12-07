@@ -57,7 +57,7 @@ svg.i{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.8;stro
 
 /* ---------- trình viết ---------- */
 .bar{display:flex;align-items:center;flex-wrap:wrap;gap:4px 0;background:var(--bar);border-bottom:1px solid var(--line);position:relative;z-index:3;
-  padding:4px max(6px,env(safe-area-inset-right)) 4px max(6px,env(safe-area-inset-left));padding-top:calc(env(safe-area-inset-top) + 12px)}
+  padding:4px max(6px,env(safe-area-inset-right)) 4px max(6px,env(safe-area-inset-left));padding-top:calc(env(safe-area-inset-top) + 8px)}
 .grp{display:flex;align-items:center;gap:2px;padding:0 6px;border-right:1px solid var(--line)}
 .grp:last-child{border-right:0}
 .grp.end{margin-left:auto}
