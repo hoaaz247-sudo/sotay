@@ -1,5 +1,5 @@
-// Cho app mở được khi không có mạng: lấy bản mới khi có mạng, dùng bản đã lưu khi mất mạng
-const V = 'sotay-v4';
+﻿// Cho app má»Ÿ Ä‘Æ°á»£c khi khÃ´ng cÃ³ máº¡ng: láº¥y báº£n má»›i khi cÃ³ máº¡ng, dÃ¹ng báº£n Ä‘Ã£ lÆ°u khi máº¥t máº¡ng
+const V = 'sotay-v5';
 const ASSETS = ['./', 'index.html', 'app.css', 'manifest.webmanifest',
   'js/main.js', 'js/util.js', 'js/db.js', 'js/ink.js', 'js/shapes.js', 'js/paper.js', 'js/pouch.js', 'js/library.js', 'js/editor.js',
   'js/items.js', 'js/files.js',
