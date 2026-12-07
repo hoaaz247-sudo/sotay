@@ -13,6 +13,7 @@ const ICON = {
   line: '<path d="M5 19 19 5"/><circle cx="5" cy="19" r="1.5"/><circle cx="19" cy="5" r="1.5"/>',
   eraseS: '<path d="m7.5 20-4-4L14 5.5l6 6L11.5 20z"/><path d="M11.5 20H20"/><path d="m9.5 10 6 6"/>',
   erase: '<path d="m7.5 20-4-4L14 5.5l6 6L11.5 20z"/><path d="M11.5 20H20"/><circle cx="8.5" cy="15.5" r="1.3" fill="currentColor"/>',
+  lasso: '<path d="M12 4.5c4.4 0 8 2.1 8 4.8s-3.6 4.8-8 4.8-8-2.1-8-4.8 3.6-4.8 8-4.8z" stroke-dasharray="2.6 2.4"/><path d="M7.5 13.3c-1.2 1.6-.6 3.6 1.2 4.2 1.4.5 1.6 2 .8 3"/>',
 };
 const DEF = () => ({
   id: 'pouch',
@@ -40,7 +41,9 @@ export const pouch = {
     $('erasers').addEventListener('click', onErasers);
     render();
   },
+  onSel: null,   // gọi khi đổi công cụ
   current() {
+    if (st.sel === 'lasso') return { t: 'lasso', c: '#2451d6', w: 1 };
     if (st.sel === 'eraseS' || st.sel === 'erase') return { t: st.sel, c: '#000', w: ER[st.sel][st.er[st.sel]] };
     const p = st.pens.find(x => x.id === st.sel) || st.pens[0];
     return { t: p.t, c: p.c, w: p.w };
@@ -62,7 +65,7 @@ function penBtn(p) {
 function render() {
   $('pens').innerHTML = st.pens.map(penBtn).join('') +
     (st.pens.length < 10 ? '<button class="t" data-add aria-label="Thêm bút" title="Thêm bút vào túi"><svg class="i" viewBox="0 0 24 24"><path d="M12 6v12M6 12h12"/></svg></button>' : '');
-  $('erasers').innerHTML = [['eraseS', 'Tẩy cả nét'], ['erase', 'Tẩy từng phần']].map(([k, n]) =>
+  $('erasers').innerHTML = [['eraseS', 'Tẩy cả nét'], ['erase', 'Tẩy từng phần'], ['lasso', 'Khoanh vùng chọn nét']].map(([k, n]) =>
     `<button class="t pen" data-er="${k}" aria-pressed="${st.sel === k}" aria-label="${n}" title="${n}"><svg viewBox="0 0 24 24">${ICON[k]}</svg></button>`).join('');
 }
 
@@ -77,13 +80,20 @@ function onPens(e) {
   const id = b.dataset.pen;
   if (st.sel === id) { if (!justClosed('pen:' + id)) editPen(b, id); return; }
   st.sel = id; save(); render(); pouch.tip();
+  if (pouch.onSel) pouch.onSel();
 }
 
 function onErasers(e) {
   const b = e.target.closest('button'); if (!b) return;
   const k = b.dataset.er;
-  if (st.sel === k) { if (!justClosed('er')) editEraser(b); return; }
+  if (st.sel === k) {
+    if (k === 'lasso') toast('Khoanh quanh các nét để chọn; chạm chỗ trống để dán');
+    else if (!justClosed('er')) editEraser(b);
+    return;
+  }
   st.sel = k; save(); render();
+  if (k === 'lasso') toast('Khoanh quanh các nét để chọn');
+  if (pouch.onSel) pouch.onSel();
 }
 
 function editPen(anchor, id) {

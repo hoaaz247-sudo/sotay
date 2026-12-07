@@ -143,6 +143,27 @@ svg.i{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.8;stro
 .steps{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 .field input[type=number]{width:100%;height:46px;padding:0 14px;font-size:16px;border:1px solid var(--line);border-radius:12px;background:var(--bar)}
 
+/* vùng khoanh chọn nét */
+.lsel{position:absolute;z-index:4;left:calc(var(--x) * var(--z) * 1px - 8px);top:calc(var(--y) * var(--z) * 1px - 8px);
+  width:calc(var(--w) * var(--z) * 1px + 16px);height:calc(var(--h) * var(--z) * 1px + 16px);
+  border:1.5px dashed #2451d6;border-radius:8px;background:rgba(36,81,214,.05);touch-action:none;cursor:move}
+.lsel.moving{background:none}
+.lsel.moving .lbar{display:none}
+.lbar{position:absolute;bottom:calc(100% + 8px);left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:2px;padding:4px;
+  background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:12px;box-shadow:0 8px 24px rgba(0,0,0,.18);white-space:nowrap;cursor:default}
+.lsel.below .lbar{bottom:auto;top:calc(100% + 8px)}
+.lbar span{font-size:13px;color:var(--mut);padding:0 8px}
+.lbar button,.lpaste button{height:40px;padding:0 12px;border:0;border-radius:9px;background:none;font-size:15px;font-weight:500}
+.lbar button:hover,.lpaste button:hover{background:var(--sel)}
+.lbar button.danger{color:#c8283c}
+.lpaste{position:absolute;z-index:4;left:calc(var(--x) * var(--z) * 1px);top:calc(var(--y) * var(--z) * 1px);transform:translate(-50%,calc(-100% - 10px));
+  background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:0 8px 24px rgba(0,0,0,.18);padding:4px}
+/* chế độ xem: ẩn thanh bút */
+.vfab{position:absolute;z-index:5;top:calc(env(safe-area-inset-top) + var(--edge));right:max(10px,env(safe-area-inset-right));display:flex;align-items:center;gap:2px;
+  padding:3px;background:var(--bar);border:1px solid var(--line);border-radius:14px;box-shadow:0 6px 18px rgba(0,0,0,.15)}
+.vfab .pg{padding:0 6px}
+#editor.viewmode #ebar{display:none}
+#editor:not(.viewmode) .vfab{display:none}
 #live,#pred{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
 #live.hl{opacity:.45;mix-blend-mode:multiply}
 

@@ -15,7 +15,7 @@ const px = pred.getContext('2d', { desynchronized: true });
 const MAXPX = 8e6, ZMIN = 0.35, ZMAX = 3, GAP = 20;
 const canPred = typeof PointerEvent !== 'undefined' && 'getPredictedEvents' in PointerEvent.prototype;
 
-export const prefs = { id: 'prefs', fingerDraw: false, predict: true };
+export const prefs = { id: 'prefs', fingerDraw: false, predict: true, view: false };
 let nb = null, pages = [], byEl = new Map(), z = 1, fit = true, dpr = 1, exitCb = null;
 let undoS = [], redoS = [], dirty = new Set(), saveT = 0;
 let act = null, pb = null, penActive = false, penUp = -1e9;
@@ -26,6 +26,7 @@ export async function openNotebook(n, onExit) {
   undoS = []; redoS = []; updUndo();
   $('nbTitle').textContent = nb.name;
   setState('Đã lưu');
+  $('editor').classList.toggle('viewmode', !!prefs.view);
   const data = await Promise.all(nb.pages.map(id => db.get('pages', id)));
   pagesEl.innerHTML = ''; pages = []; byEl.clear();
   data.forEach((d, i) => {
@@ -44,7 +45,7 @@ export async function openNotebook(n, onExit) {
 }
 
 async function exit() {
-  closePop();
+  closePop(); clearSel(); hidePaste();
   await flush();
   for (const pg of pages) { io.unobserve(pg.el); release(pg); }
   pagesEl.innerHTML = ''; pages = []; byEl.clear();
@@ -222,19 +223,22 @@ function cursor(x, y, r) {
 }
 
 scroller.addEventListener('pointerdown', e => {
+  if (prefs.view || e.button > 0 || act) return;
+  // Kéo vùng đã chọn (bằng bút hay ngón tay đều được)
+  if (sel && e.target.closest('.lsel')) { startMove(e); return; }
   if (e.pointerType === 'touch' && (!prefs.fingerDraw || gest.pts.size > 1)) return;
-  if (e.button > 0 || act) return;
   const el = e.target.closest('.page'); if (!el) return;
   const pg = byEl.get(el); if (!pg) return;
   if (document.activeElement && document.activeElement.tagName === 'TEXTAREA') document.activeElement.blur();
-  closePop(); stopMomentum();
+  closePop(); stopMomentum(); clearSel(); hidePaste();
   if (e.pointerType === 'pen') { penActive = true; palmFromPen(); }
   ensureCanvas(pg);
+  const tool = pouch.current();
+  if (tool.t === 'lasso') { startLasso(e, pg); return; }
   const body = e.target.closest('.nbody');
   if (body && !body.isConnected) return;
   const surf = body ? noteSurface(pg, body) : pageSurface(pg);
   if (!surf || !surf.cx) return;
-  const tool = pouch.current();
   const pr = overlayTo(surf);
   const x = (e.clientX - pr.left) / z, y = (e.clientY - pr.top) / z;
   act = { id: e.pointerId, type: e.pointerType, surf, pr, s: { t: tool.t, c: tool.c, w: tool.w, p: [x, y] },
@@ -251,11 +255,13 @@ scroller.addEventListener('pointerdown', e => {
 
 scroller.addEventListener('pointermove', e => {
   if (!act || e.pointerId !== act.id) return;
+  if (act.mode === 'move') { moveSel(e); return; }
   const list = (e.getCoalescedEvents && e.getCoalescedEvents()) || [];
   const pr = act.pr;
   for (const ev of (list.length ? list : [e])) addPt((ev.clientX - pr.left) / z, (ev.clientY - pr.top) / z);
   const s = act.s, cx = (e.clientX - pr.left) / z, cy = (e.clientY - pr.top) / z;
   if (Math.hypot(e.clientX - act.ax, e.clientY - act.ay) > 4) { act.ax = e.clientX; act.ay = e.clientY; if (!act.snap) armHold(); }
+  if (s.t === 'lasso') { drawLasso(s.p); return; }
   if (s.t === 'eraseS') { cursor(cx, cy, s.w); return; }
   if (s.t === 'erase') { cursor(cx, cy, s.w / 2); return; }
   if (s.t === 'line' || act.snap === 'line') { clearCtx(lx); lineSeg(lx, s.p); return; }
@@ -277,6 +283,7 @@ function lineSeg(c, p) { if (p.length < 4) return; c.beginPath(); c.moveTo(p[0],
 
 function addPt(x, y) {
   const a = act, s = a.s;
+  if (s.t === 'lasso') { if ((x - a.last[0]) ** 2 + (y - a.last[1]) ** 2 > (1.5 / z) ** 2) { s.p.push(x, y); a.last = [x, y]; } return; }
   if (s.t === 'eraseS') { eraseAt(x, y); return; }
   if ((x - a.last[0]) ** 2 + (y - a.last[1]) ** 2 < (0.35 / z) ** 2) return;
   if (s.t === 'line' || a.snap === 'line') { s.p = [s.p[0], s.p[1], x, y]; a.last = [x, y]; return; }
@@ -316,7 +323,9 @@ function end(e) {
   clearTimeout(a.holdT);
   if (a.type === 'pen') { penActive = false; penUp = performance.now(); }
   clearPred(); clearCtx(lx); clearCtx(px); pb = null;
+  if (a.mode === 'move') { endMove(a); return; }
   const { surf, s } = a, pg = surf.pg, cx = surf.cx;
+  if (s.t === 'lasso') { lx.setLineDash([]); endLasso(surf, s.p); return; }
   if (cx) cx.globalCompositeOperation = 'source-over';
   const entry = { pg, owner: surf.owner, key: 'strokes', before: a.before };
   if (s.t === 'eraseS') { if (a.changed) { pushUndo(entry); markDirty(pg); } return; }
@@ -334,9 +343,162 @@ function cancelStroke() {
   if (!act) return;
   const a = act; act = null;
   clearTimeout(a.holdT);
-  clearCtx(lx); clearCtx(px); pb = null;
+  clearCtx(lx); clearCtx(px); pb = null; lx.setLineDash([]);
+  if (a.mode === 'move') { a.surf.render(); if (selEl) { selEl.style.transform = ''; selEl.classList.remove('moving'); } return; }
   if (a.s.t === 'erase' || a.s.t === 'eraseS') { a.surf.owner.strokes = a.before; a.surf.render(); }
 }
+
+/* ---------------- khoanh vùng: chọn, di chuyển, xóa, sao chép, dán nét ---------------- */
+let sel = null, selEl = null, clip = null, pasteEl = null;
+
+function startLasso(e, pg) {
+  const surf = pageSurface(pg), pr = overlayTo(surf);
+  const x = (e.clientX - pr.left) / z, y = (e.clientY - pr.top) / z;
+  act = { id: e.pointerId, type: e.pointerType, surf, pr, s: { t: 'lasso', p: [x, y] }, last: [x, y], mid: [x, y], ax: e.clientX, ay: e.clientY, snap: 'lasso', holdT: 0 };
+  try { scroller.setPointerCapture(e.pointerId); } catch (_) { /* không sao */ }
+  live.classList.remove('hl');
+}
+function drawLasso(p) {
+  clearCtx(lx);
+  lx.save();
+  lx.globalCompositeOperation = 'source-over'; lx.globalAlpha = 1;
+  lx.setLineDash([6 / z, 5 / z]); lx.lineWidth = 1.6 / z; lx.strokeStyle = '#2451d6'; lx.fillStyle = 'rgba(36,81,214,.06)';
+  lx.beginPath(); lx.moveTo(p[0], p[1]);
+  for (let i = 2; i < p.length; i += 2) lx.lineTo(p[i], p[i + 1]);
+  lx.closePath(); lx.fill(); lx.stroke();
+  lx.restore();
+}
+function inPoly(x, y, P) {
+  let c = false;
+  for (let i = 0, n = P.length / 2, j = n - 1; i < n; j = i++) {
+    const xi = P[2 * i], yi = P[2 * i + 1], xj = P[2 * j], yj = P[2 * j + 1];
+    if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) c = !c;
+  }
+  return c;
+}
+// Nét được chọn khi phần lớn (≥ 60%) nằm trong vùng khoanh
+function insideFrac(s, P) {
+  const p = s.p; let n = 0, k = 0;
+  for (let i = 0; i < p.length; i += 2) {
+    n++; if (inPoly(p[i], p[i + 1], P)) k++;
+    if (i >= 2) { n++; if (inPoly((p[i] + p[i - 2]) / 2, (p[i + 1] + p[i - 1]) / 2, P)) k++; }
+  }
+  return n ? k / n : 0;
+}
+function bboxOf(list) {
+  const b = [1e9, 1e9, -1e9, -1e9];
+  for (const s of list) {
+    const r = s.w / 2;
+    for (let i = 0; i < s.p.length; i += 2) {
+      b[0] = Math.min(b[0], s.p[i] - r); b[1] = Math.min(b[1], s.p[i + 1] - r);
+      b[2] = Math.max(b[2], s.p[i] + r); b[3] = Math.max(b[3], s.p[i + 1] + r);
+    }
+  }
+  return b;
+}
+function endLasso(surf, P) {
+  const b = bboxOf([{ p: P, w: 0 }]);
+  if (b[2] - b[0] < 8 / z && b[3] - b[1] < 8 / z) {   // chạm nhẹ: hiện nút dán
+    if (clip) showPaste(surf, P[0], P[1]);
+    return;
+  }
+  const set = new Set(surf.owner.strokes.filter(s => insideFrac(s, P) >= 0.6));
+  if (![...set].some(s => s.t !== 'erase')) { toast('Không có nét nào trong vùng khoanh'); return; }
+  sel = { surf, set };
+  showSel();
+}
+function selList() { return sel.surf.owner.strokes.filter(s => sel.set.has(s)); }
+function showSel() {
+  if (selEl) selEl.remove();
+  const b = bboxOf(selList().filter(s => s.t !== 'erase'));
+  const n = selList().filter(s => s.t !== 'erase').length;
+  selEl = document.createElement('div');
+  selEl.className = 'lsel' + (b[1] * z < 64 ? ' below' : '');
+  selEl.style.cssText = `--x:${b[0]};--y:${b[1]};--w:${b[2] - b[0]};--h:${b[3] - b[1]}`;
+  selEl.innerHTML = `<div class="lbar ui"><span>${n} nét</span><button data-l="copy">Sao chép</button><button data-l="dup">Nhân bản</button><button data-l="del" class="danger">Xóa</button></div>`;
+  selEl.querySelector('.lbar').onclick = ev => {
+    const k = ev.target.closest('[data-l]')?.dataset.l; if (!k) return;
+    if (k === 'copy') copySel();
+    else if (k === 'dup') { const c = makeClip(); const cx = (c.b[0] + c.b[2]) / 2 + 24, cy = (c.b[1] + c.b[3]) / 2 + 24; pasteAt(sel.surf, cx, cy, c); }
+    else delSel();
+  };
+  sel.surf.el.appendChild(selEl);
+}
+function clearSel() { sel = null; if (selEl) { selEl.remove(); selEl = null; } }
+function makeClip() {
+  const list = selList();
+  return { strokes: JSON.parse(JSON.stringify(list)), b: bboxOf(list.filter(s => s.t !== 'erase')) };
+}
+function copySel() {
+  if (!sel) return;
+  clip = makeClip();
+  toast(`Đã sao chép ${clip.strokes.filter(s => s.t !== 'erase').length} nét. Chạm chỗ trống bằng công cụ khoanh để dán`);
+}
+function delSel() {
+  if (!sel) return;
+  const { surf, set } = sel, o = surf.owner;
+  pushUndo({ pg: surf.pg, owner: o, key: 'strokes', before: o.strokes });
+  o.strokes = o.strokes.filter(s => !set.has(s));
+  surf.render(); markDirty(surf.pg); clearSel(); toast('Đã xóa nét đã chọn');
+}
+const shift = (s, dx, dy) => ({ ...s, p: roundPts(s.p.map((v, i) => v + (i % 2 ? dy : dx))) });
+function pasteAt(surf, cx, cy, c = clip) {
+  if (!c) return;
+  const dx = cx - (c.b[0] + c.b[2]) / 2, dy = cy - (c.b[1] + c.b[3]) / 2;
+  const add = c.strokes.map(s => shift(s, dx, dy)), o = surf.owner;
+  pushUndo({ pg: surf.pg, owner: o, key: 'strokes', before: o.strokes });
+  o.strokes = o.strokes.concat(add);
+  surf.render(); markDirty(surf.pg);
+  sel = { surf, set: new Set(add) }; showSel();
+}
+function showPaste(surf, x, y) {
+  hidePaste();
+  pasteEl = document.createElement('div');
+  pasteEl.className = 'lpaste ui';
+  pasteEl.style.cssText = `--x:${x};--y:${y}`;
+  pasteEl.innerHTML = '<button>Dán</button>';
+  pasteEl.onclick = () => { hidePaste(); pasteAt(surf, x, y); };
+  surf.el.appendChild(pasteEl);
+}
+function hidePaste() { if (pasteEl) { pasteEl.remove(); pasteEl = null; } }
+
+// Di chuyển: nét đã chọn tạm vẽ trên lớp phủ, trang vẽ lại không có chúng
+function startMove(e) {
+  const surf = sel.surf;
+  if (!surf.cx) return;
+  closePop(); stopMomentum(); hidePaste();
+  if (e.pointerType === 'pen') { penActive = true; palmFromPen(); }
+  const pr = overlayTo(surf), full = surf.owner.strokes;
+  act = { id: e.pointerId, type: e.pointerType, mode: 'move', surf, pr, x0: e.clientX, y0: e.clientY, dx: 0, dy: 0, full };
+  try { scroller.setPointerCapture(e.pointerId); } catch (_) { /* không sao */ }
+  live.classList.remove('hl');
+  surf.owner.strokes = full.filter(s => !sel.set.has(s)); surf.render(); surf.owner.strokes = full;
+  selEl.classList.add('moving');
+  drawMoving(act);
+}
+function drawMoving(a) {
+  clearCtx(lx);
+  lx.save(); lx.translate(a.dx, a.dy);
+  for (const s of a.full) if (sel.set.has(s)) drawStroke(lx, s);
+  lx.restore();
+}
+function moveSel(e) {
+  const a = act;
+  a.dx = (e.clientX - a.x0) / z; a.dy = (e.clientY - a.y0) / z;
+  selEl.style.transform = `translate(${a.dx * z}px,${a.dy * z}px)`;
+  drawMoving(a);
+}
+function endMove(a) {
+  const { surf } = a, o = surf.owner;
+  selEl.style.transform = ''; selEl.classList.remove('moving');
+  if (Math.abs(a.dx) < 0.5 && Math.abs(a.dy) < 0.5) { surf.render(); return; }
+  const moved = new Set();
+  o.strokes = a.full.map(s => { if (!sel.set.has(s)) return s; const n = shift(s, a.dx, a.dy); moved.add(n); return n; });
+  pushUndo({ pg: surf.pg, owner: o, key: 'strokes', before: a.full });
+  surf.render(); markDirty(surf.pg);
+  sel.set = moved; showSel();
+}
+pouch.onSel = () => { clearSel(); hidePaste(); };
 
 /* ---------------- ngón tay: cuộn, phóng to, chạm 2 ngón hoàn tác ---------------- */
 const gest = { pts: new Map(), palm: new Set(), mode: null, max: 0, t0: 0, moved: false, panning: false, s0: null };
@@ -358,6 +520,7 @@ function palmFromPen() {
 
 scroller.addEventListener('touchstart', e => {
   e.preventDefault();
+  if (e.target.closest && e.target.closest('.lsel')) return;   // ngón tay đang kéo vùng đã chọn
   const now = performance.now();
   for (const t of e.changedTouches) {
     if (t.touchType === 'stylus') continue;
@@ -426,7 +589,7 @@ function touchEnd(e) {
   for (const t of e.changedTouches) { gest.pts.delete(t.identifier); gest.palm.delete(t.identifier); }
   const n = gest.pts.size, now = performance.now();
   if (n === 0 && gest.max) {
-    if (!gest.moved && e.type === 'touchend' && now - gest.t0 < 320 && gest.max === 2) undo();
+    if (!gest.moved && e.type === 'touchend' && now - gest.t0 < 320 && gest.max === 2 && !prefs.view) undo();
     if (gest.mode === 'pan' && gest.panning && now - gest.lt < 80) startMomentum(gest.vx, gest.vy);
     if (gest.mode === 'pinch') settle();
     gest.mode = null; gest.max = 0; gest.panning = false; gest.pinching = false; gest.s0 = null;
@@ -472,6 +635,7 @@ function pushUndo(entry) {
 }
 function swap(from, to, msg) {
   const u = from.pop(); if (!u) return;
+  clearSel(); hidePaste();
   to.push({ ...u, before: u.owner[u.key] });
   u.owner[u.key] = u.before;
   if (u.owner === u.pg.d && u.key === 'strokes') renderPage(u.pg); else renderItems(u.pg);
@@ -512,7 +676,14 @@ function curIndex() {
   return i;
 }
 let piq = 0;
-function updPageInfo() { $('pgInfo').textContent = `${curIndex() + 1} / ${pages.length}`; }
+function updPageInfo() { $('pgInfo').textContent = $('vPg').textContent = `${curIndex() + 1} / ${pages.length}`; }
+// Chế độ xem: ẩn thanh bút cho rộng chỗ đọc (hợp với điện thoại); bút không viết, ngón tay cuộn và phóng to
+function setView(on) {
+  prefs.view = on; savePrefs();
+  closePop(); clearSel(); hidePaste();
+  $('editor').classList.toggle('viewmode', on);
+  toast(on ? 'Chế độ xem: bấm biểu tượng bút ở góc trên để viết tiếp' : 'Đã hiện thanh bút');
+}
 scroller.addEventListener('scroll', () => { if (!piq) piq = requestAnimationFrame(() => { piq = 0; updPageInfo(); }); });
 
 // Chèn các trang (đã có dữ liệu) vào sau trang đang xem
@@ -595,6 +766,7 @@ async function deletePage() {
   const i = curIndex(), pg = pages[i];
   const ok = await modal({ title: `Xóa trang ${i + 1}?`, body: '<p>Xóa rồi thì không lấy lại được.</p>', ok: 'Xóa trang', danger: true });
   if (!ok) return;
+  clearSel(); hidePaste();
   io.unobserve(pg.el); release(pg); pg.el.remove(); byEl.delete(pg.el);
   pages.splice(i, 1); nb.pages.splice(i, 1);
   undoS = undoS.filter(u => u.pg !== pg); redoS = redoS.filter(u => u.pg !== pg); updUndo();
@@ -607,6 +779,8 @@ async function deletePage() {
 
 /* ---------------- thanh công cụ ---------------- */
 $('back').onclick = exit;
+$('vBack').onclick = exit;
+$('vEdit').onclick = () => setView(false);
 $('undo').onclick = undo;
 $('redo').onclick = redo;
 $('addPage').onclick = e => {
@@ -642,6 +816,7 @@ $('moreBtn').onclick = e => {
   if (justClosed('more')) return;
   const on = v => v ? 'Bật' : 'Tắt';
   pop(e.currentTarget, `<div class="menu">
+<button data-m="view">Chế độ xem <small>ẩn thanh bút</small></button><hr>
 <button data-m="fit">Vừa khít chiều ngang</button>
 <button data-m="zin">Phóng to <small>${Math.round(z * 100)}%</small></button>
 <button data-m="zout">Thu nhỏ</button><hr>
@@ -654,7 +829,8 @@ $('moreBtn').onclick = e => {
     el.onclick = ev => {
       const m = ev.target.closest('[data-m]')?.dataset.m; if (!m) return;
       closePop();
-      if (m === 'fit') { fit = true; zoomTo(fitZoom()); }
+      if (m === 'view') setView(true);
+      else if (m === 'fit') { fit = true; zoomTo(fitZoom()); }
       else if (m === 'zin') { fit = false; zoomTo(clamp(z * 1.25, ZMIN, ZMAX)); }
       else if (m === 'zout') { fit = false; zoomTo(clamp(z / 1.25, ZMIN, ZMAX)); }
       else if (m === 'finger') { prefs.fingerDraw = !prefs.fingerDraw; savePrefs(); toast(prefs.fingerDraw ? 'Ngón tay viết được; cuộn bằng 2 ngón' : 'Chỉ bút mới viết; ngón tay để cuộn'); }
@@ -701,4 +877,12 @@ document.addEventListener('keydown', e => {
   const mod = e.ctrlKey || e.metaKey;
   if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? redo() : undo(); }
   else if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); }
+  else if (mod && e.key.toLowerCase() === 'c' && sel) { e.preventDefault(); copySel(); }
+  else if (mod && e.key.toLowerCase() === 'v' && clip) {
+    e.preventDefault();
+    const { pg, x, y } = spot(0, 0); clearSel(); hidePaste();
+    pasteAt(pageSurface(pg), x, y);
+  }
+  else if ((e.key === 'Delete' || e.key === 'Backspace') && sel) { e.preventDefault(); delSel(); }
+  else if (e.key === 'Escape' && sel) clearSel();
 });
