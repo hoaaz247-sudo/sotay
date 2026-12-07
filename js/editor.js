@@ -5,11 +5,13 @@ import { PAGE_W, PAGE_H, drawStroke, hits, roundPts } from './ink.js';
 import { recognize } from './shapes.js';
 import { pouch } from './pouch.js';
 import { paperHTML, bindPaper, paperStyle } from './paper.js';
+import { initItems, renderItems, resizeNotes, noteSurface, addItem, NOTE_COLORS, NOTE_HEAD, randomIcon } from './items.js';
+import { getDoc, closeDocs, fileURL, importFiles, pickFiles } from './files.js';
 
 const scroller = $('scroller'), pagesEl = $('pages'), vp = $('viewport'), live = $('live'), pred = $('pred');
 const lx = live.getContext('2d', { desynchronized: true });
 const px = pred.getContext('2d', { desynchronized: true });
-const MAXPX = 16e6, ZMIN = 0.35, ZMAX = 3, GAP = 20;
+const MAXPX = 8e6, ZMIN = 0.35, ZMAX = 3, GAP = 20;
 const canPred = typeof PointerEvent !== 'undefined' && 'getPredictedEvents' in PointerEvent.prototype;
 
 export const prefs = { id: 'prefs', fingerDraw: false, predict: true };
@@ -26,7 +28,7 @@ export async function openNotebook(n, onExit) {
   const data = await Promise.all(nb.pages.map(id => db.get('pages', id)));
   pagesEl.innerHTML = ''; pages = []; byEl.clear();
   data.forEach((d, i) => {
-    if (!d) d = { id: nb.pages[i], nb: nb.id, paper: { ...nb.paper }, strokes: [] };
+    if (!d) d = { id: nb.pages[i], nb: nb.id, paper: { ...nb.paper }, strokes: [], items: [] };
     pages.push(makePage(d));
   });
   for (const pg of pages) pagesEl.appendChild(pg.el);
@@ -34,6 +36,7 @@ export async function openNotebook(n, onExit) {
   sizeOverlay();
   fit = true;
   applyZoom(fitZoom());
+  for (const pg of pages) renderItems(pg);
   scroller.scrollTop = 0; scroller.scrollLeft = 0;
   updPageInfo();
   pouch.tip();
@@ -44,6 +47,7 @@ async function exit() {
   await flush();
   for (const pg of pages) { io.unobserve(pg.el); release(pg); }
   pagesEl.innerHTML = ''; pages = []; byEl.clear();
+  closeDocs();
   $('editor').hidden = true;
   if (exitCb) exitCb();
 }
@@ -51,7 +55,15 @@ async function exit() {
 function makePage(d) {
   const el = document.createElement('div');
   el.className = 'page';
-  const pg = { d, el, cv: null, cx: null, rz: 0, k: 1 };
+  if (!d.items) d.items = [];
+  const pg = { d, el, cv: null, cx: null, bg: null, rz: 0, k: 1, W: d.w || PAGE_W, H: d.h || PAGE_H };
+  if (d.bg) el.classList.add('hasbg');
+  if (d.bg && d.bg.kind === 'img') {
+    const im = document.createElement('img');
+    im.className = 'bg'; im.alt = ''; im.decoding = 'async'; im.draggable = false;
+    el.appendChild(im);
+    fileURL(d.bg.file).then(u => { if (u) im.src = u; });
+  }
   byEl.set(el, pg);
   io.observe(el);
   return pg;
@@ -62,53 +74,82 @@ const io = new IntersectionObserver(ents => {
   for (const e of ents) {
     const pg = byEl.get(e.target); if (!pg) continue;
     if (e.isIntersecting) ensureCanvas(pg);
-    else if (!act || act.pg !== pg) release(pg);
+    else if (!act || act.surf.pg !== pg) release(pg);
   }
 }, { root: scroller, rootMargin: '120% 0px' });
 
 function ensureCanvas(pg) {
   if (!pg.cv) {
+    if (pg.d.bg && pg.d.bg.kind === 'pdf') {
+      pg.bg = document.createElement('canvas');
+      pg.bg.className = 'bg';
+      pg.el.prepend(pg.bg);
+    }
     pg.cv = document.createElement('canvas');
-    pg.el.appendChild(pg.cv);
+    pg.cv.className = 'ink';
+    pg.el.insertBefore(pg.cv, pg.itemsEl || null);
     pg.cx = pg.cv.getContext('2d');
   }
-  if (pg.rz !== z) { sizeCanvas(pg); renderPage(pg); }
+  if (pg.rz !== z) { sizeCanvas(pg); renderPage(pg); renderBg(pg); }
 }
 function sizeCanvas(pg) {
-  const w = PAGE_W * z, h = PAGE_H * z;
+  const w = pg.W * z, h = pg.H * z;
   const r = Math.min(dpr, Math.sqrt(MAXPX / (w * h)));
   pg.cv.width = Math.round(w * r); pg.cv.height = Math.round(h * r);
-  pg.k = pg.cv.width / PAGE_W;
+  pg.k = pg.cv.width / pg.W;
   pg.cx.setTransform(pg.k, 0, 0, pg.k, 0, 0);
   pg.rz = z;
 }
 function renderPage(pg) {
   if (!pg.cx) return;
   pg.cx.globalCompositeOperation = 'source-over';
-  pg.cx.clearRect(0, 0, PAGE_W, PAGE_H);
+  pg.cx.clearRect(0, 0, pg.W, pg.H);
   for (const s of pg.d.strokes) drawStroke(pg.cx, s);
+}
+// Vẽ trang PDF làm nền, đúng độ nét của mức phóng hiện tại
+let pdfWarned = false;
+async function renderBg(pg) {
+  const bg = pg.d.bg;
+  if (!bg || bg.kind !== 'pdf' || !pg.bg) return;
+  const tok = pg.bgTok = (pg.bgTok || 0) + 1;
+  try {
+    const page = await (await getDoc(bg.file)).getPage(bg.page);
+    if (tok !== pg.bgTok || !pg.bg || !pg.cv) return;
+    const cv = pg.bg;
+    if (cv.width !== pg.cv.width) { cv.width = pg.cv.width; cv.height = pg.cv.height; }
+    const base = page.getViewport({ scale: 1 });
+    if (pg.bgTask) pg.bgTask.cancel();
+    pg.bgTask = page.render({ canvasContext: cv.getContext('2d'), viewport: page.getViewport({ scale: cv.width / base.width }) });
+    await pg.bgTask.promise;
+  } catch (err) {
+    if (err && err.name === 'RenderingCancelledException') return;
+    console.error(err);
+    if (!pdfWarned) { pdfWarned = true; toast('Chưa hiển thị được PDF: lần đầu mở PDF cần có mạng'); }
+  }
 }
 function release(pg) {
   if (!pg.cv) return;
-  pg.cv.width = pg.cv.height = 0;
-  pg.cv.remove();
-  pg.cv = pg.cx = null; pg.rz = 0;
+  if (pg.bgTask) { pg.bgTask.cancel(); pg.bgTask = null; }
+  pg.bgTok = (pg.bgTok || 0) + 1;
+  for (const c of [pg.cv, pg.bg]) if (c) { c.width = c.height = 0; c.remove(); }
+  pg.cv = pg.cx = pg.bg = null; pg.rz = 0;
 }
-const rq = new Set(); let rqId = 0;
-function queueRender(pg) {
-  rq.add(pg);
-  if (!rqId) rqId = requestAnimationFrame(() => { rqId = 0; for (const p of rq) renderPage(p); rq.clear(); });
+const rq = new Map(); let rqId = 0;
+function queueRender(surf) {
+  rq.set(surf.owner, surf);
+  if (!rqId) rqId = requestAnimationFrame(() => { rqId = 0; for (const s of rq.values()) s.render(); rq.clear(); });
 }
 
 /* ---------------- thu phóng ---------------- */
 function fitZoom() { return clamp((scroller.clientWidth - 2 * GAP) / PAGE_W, ZMIN, 1.6); }
 function applyZoom(nz) {
   z = nz;
-  pagesEl.style.gap = pagesEl.style.paddingTop = (GAP * z).toFixed(1) + 'px';
+  pagesEl.style.setProperty('--z', z);
+  pagesEl.style.gap = (GAP * z).toFixed(1) + 'px';
   pagesEl.style.padding = `${(GAP * z).toFixed(1)}px ${(GAP * z).toFixed(1)}px 120px`;
   for (const pg of pages) {
-    pg.el.style.width = PAGE_W * z + 'px';
-    pg.el.style.height = PAGE_H * z + 'px';
+    pg.el.style.width = pg.W * z + 'px';
+    pg.el.style.height = pg.H * z + 'px';
     paperStyle(pg.el, pg.d.paper, z);
   }
 }
@@ -121,7 +162,12 @@ function zoomAt(nz, cx, cy, base) {
 let settleT = 0;
 function settle() {
   clearTimeout(settleT);
-  settleT = setTimeout(() => { for (const pg of pages) if (pg.cv && pg.rz !== z) { sizeCanvas(pg); renderPage(pg); } }, 120);
+  settleT = setTimeout(() => {
+    for (const pg of pages) {
+      if (pg.cv && pg.rz !== z) { sizeCanvas(pg); renderPage(pg); renderBg(pg); }
+      resizeNotes(pg);
+    }
+  }, 120);
 }
 function zoomTo(nz) {
   const w = scroller.clientWidth, h = scroller.clientHeight;
@@ -150,9 +196,13 @@ function setup(c, s) {
   c.strokeStyle = c.fillStyle = s.t === 'erase' ? '#000' : s.c;
 }
 function dot(c, x, y, w) { c.beginPath(); c.arc(x, y, w / 2, 0, 7); c.fill(); }
-// Đặt hệ toạ độ của lớp vẽ tạm trùng với toạ độ trang đang viết
-function overlayTo(pg) {
-  const pr = pg.el.getBoundingClientRect(), vr = vp.getBoundingClientRect();
+// Bề mặt để viết: chính trang, hoặc một giấy note trên trang
+function pageSurface(pg) {
+  return { pg, el: pg.el, owner: pg.d, get cx() { return pg.cx; }, render: () => renderPage(pg) };
+}
+// Đặt hệ toạ độ của lớp vẽ tạm trùng với toạ độ bề mặt đang viết
+function overlayTo(surf) {
+  const pr = surf.el.getBoundingClientRect(), vr = vp.getBoundingClientRect();
   const k = dpr * z;
   for (const c of [lx, px]) c.setTransform(k, 0, 0, k, (pr.left - vr.left) * dpr, (pr.top - vr.top) * dpr);
   return pr;
@@ -175,19 +225,24 @@ scroller.addEventListener('pointerdown', e => {
   if (e.button > 0 || act) return;
   const el = e.target.closest('.page'); if (!el) return;
   const pg = byEl.get(el); if (!pg) return;
+  if (document.activeElement && document.activeElement.tagName === 'TEXTAREA') document.activeElement.blur();
   closePop(); stopMomentum();
   if (e.pointerType === 'pen') { penActive = true; palmFromPen(); }
   ensureCanvas(pg);
+  const body = e.target.closest('.nbody');
+  if (body && !body.isConnected) return;
+  const surf = body ? noteSurface(pg, body) : pageSurface(pg);
+  if (!surf || !surf.cx) return;
   const tool = pouch.current();
-  const pr = overlayTo(pg);
+  const pr = overlayTo(surf);
   const x = (e.clientX - pr.left) / z, y = (e.clientY - pr.top) / z;
-  act = { id: e.pointerId, type: e.pointerType, pg, pr, s: { t: tool.t, c: tool.c, w: tool.w, p: [x, y] },
-    last: [x, y], mid: [x, y], ax: e.clientX, ay: e.clientY, snap: null, holdT: 0, before: pg.d.strokes.slice(), changed: false };
+  act = { id: e.pointerId, type: e.pointerType, surf, pr, s: { t: tool.t, c: tool.c, w: tool.w, p: [x, y] },
+    last: [x, y], mid: [x, y], ax: e.clientX, ay: e.clientY, snap: null, holdT: 0, before: surf.owner.strokes.slice(), changed: false };
   try { scroller.setPointerCapture(e.pointerId); } catch (_) { /* không sao */ }
   live.classList.toggle('hl', tool.t === 'hl');
-  const s = act.s;
+  const s = act.s, cx = surf.cx;
   if (s.t === 'eraseS') { cursor(x, y, s.w); eraseAt(x, y); return; }
-  if (s.t === 'erase') { setup(pg.cx, s); dot(pg.cx, x, y, s.w); act.changed = true; cursor(x, y, s.w / 2); return; }
+  if (s.t === 'erase') { setup(cx, s); dot(cx, x, y, s.w); act.changed = true; cursor(x, y, s.w / 2); return; }
   setup(lx, s); setup(px, s);
   if (s.t !== 'line') dot(lx, x, y, s.w);
   armHold();
@@ -226,7 +281,7 @@ function addPt(x, y) {
   if (s.t === 'line' || a.snap === 'line') { s.p = [s.p[0], s.p[1], x, y]; a.last = [x, y]; return; }
   if (a.snap) return;
   s.p.push(x, y);
-  const [ax, ay] = a.last, mx = (ax + x) / 2, my = (ay + y) / 2, c = s.t === 'erase' ? a.pg.cx : lx;
+  const [ax, ay] = a.last, mx = (ax + x) / 2, my = (ay + y) / 2, c = s.t === 'erase' ? a.surf.cx : lx;
   c.beginPath(); c.moveTo(a.mid[0], a.mid[1]); c.quadraticCurveTo(ax, ay, mx, my); c.stroke();
   a.mid = [mx, my]; a.last = [x, y];
 }
@@ -246,12 +301,12 @@ function trySnap() {
 }
 
 function eraseAt(x, y) {
-  const a = act, st = a.pg.d.strokes, r = a.s.w;
+  const a = act, st = a.surf.owner.strokes, r = a.s.w;
   let hit = false;
   for (let k = st.length - 1; k >= 0; k--) {
     if (st[k].t !== 'erase' && hits(st[k], x, y, r)) { st.splice(k, 1); hit = true; }
   }
-  if (hit) { a.changed = true; queueRender(a.pg); }
+  if (hit) { a.changed = true; queueRender(a.surf); }
 }
 
 function end(e) {
@@ -260,14 +315,15 @@ function end(e) {
   clearTimeout(a.holdT);
   if (a.type === 'pen') { penActive = false; penUp = performance.now(); }
   clearPred(); clearCtx(lx); clearCtx(px); pb = null;
-  const pg = a.pg, s = a.s;
-  if (pg.cx) pg.cx.globalCompositeOperation = 'source-over';
-  if (s.t === 'eraseS') { if (a.changed) { pushUndo(pg, a.before); markDirty(pg); } return; }
+  const { surf, s } = a, pg = surf.pg, cx = surf.cx;
+  if (cx) cx.globalCompositeOperation = 'source-over';
+  const entry = { pg, owner: surf.owner, key: 'strokes', before: a.before };
+  if (s.t === 'eraseS') { if (a.changed) { pushUndo(entry); markDirty(pg); } return; }
   if (s.t === 'line' && s.p.length < 4) return;
   roundPts(s.p);
-  pg.d.strokes.push(s);
-  pushUndo(pg, a.before);
-  if (s.t === 'erase') renderPage(pg); else if (pg.cx) drawStroke(pg.cx, s);
+  surf.owner.strokes.push(s);
+  pushUndo(entry);
+  if (s.t === 'erase') surf.render(); else if (cx) drawStroke(cx, s);
   markDirty(pg);
 }
 scroller.addEventListener('pointerup', end);
@@ -278,7 +334,7 @@ function cancelStroke() {
   const a = act; act = null;
   clearTimeout(a.holdT);
   clearCtx(lx); clearCtx(px); pb = null;
-  if (a.s.t === 'erase' || a.s.t === 'eraseS') { a.pg.d.strokes = a.before; renderPage(a.pg); }
+  if (a.s.t === 'erase' || a.s.t === 'eraseS') { a.surf.owner.strokes = a.before; a.surf.render(); }
 }
 
 /* ---------------- ngón tay: cuộn, phóng to, chạm 2 ngón hoàn tác ---------------- */
@@ -407,21 +463,21 @@ scroller.addEventListener('wheel', e => {
 document.addEventListener('gesturestart', e => e.preventDefault());
 
 /* ---------------- hoàn tác ---------------- */
-function pushUndo(pg, before) {
-  undoS.push({ pg, before });
+// Mỗi bước hoàn tác: { pg, owner (trang hoặc giấy note), key ('strokes' | 'items'), before }
+function pushUndo(entry) {
+  undoS.push(entry);
   if (undoS.length > 300) undoS.shift();
   redoS.length = 0; updUndo();
 }
-function undo() {
-  const u = undoS.pop(); if (!u) return;
-  redoS.push({ pg: u.pg, before: u.pg.d.strokes });
-  u.pg.d.strokes = u.before; renderPage(u.pg); markDirty(u.pg); updUndo(); toast('Hoàn tác');
+function swap(from, to, msg) {
+  const u = from.pop(); if (!u) return;
+  to.push({ ...u, before: u.owner[u.key] });
+  u.owner[u.key] = u.before;
+  if (u.owner === u.pg.d && u.key === 'strokes') renderPage(u.pg); else renderItems(u.pg);
+  markDirty(u.pg); updUndo(); toast(msg);
 }
-function redo() {
-  const u = redoS.pop(); if (!u) return;
-  undoS.push({ pg: u.pg, before: u.pg.d.strokes });
-  u.pg.d.strokes = u.before; renderPage(u.pg); markDirty(u.pg); updUndo(); toast('Làm lại');
-}
+function undo() { swap(undoS, redoS, 'Hoàn tác'); }
+function redo() { swap(redoS, undoS, 'Làm lại'); }
 function updUndo() { $('undo').disabled = !undoS.length; $('redo').disabled = !redoS.length; }
 
 /* ---------------- tự động lưu ---------------- */
@@ -456,19 +512,80 @@ let piq = 0;
 function updPageInfo() { $('pgInfo').textContent = `${curIndex() + 1} / ${pages.length}`; }
 scroller.addEventListener('scroll', () => { if (!piq) piq = requestAnimationFrame(() => { piq = 0; updPageInfo(); }); });
 
-async function addPage() {
+// Chèn các trang (đã có dữ liệu) vào sau trang đang xem
+async function insertPages(list) {
   const i = curIndex(), src = pages[i];
-  const d = { id: uid(), nb: nb.id, paper: { ...(src ? src.d.paper : nb.paper) }, strokes: [] };
-  const pg = makePage(d);
-  pages.splice(i + 1, 0, pg);
-  nb.pages.splice(i + 1, 0, d.id);
-  pagesEl.insertBefore(pg.el, src ? src.el.nextSibling : null);
+  let ref = src ? src.el.nextSibling : null;
+  const made = list.map(d => makePage(d));
+  pages.splice(i + 1, 0, ...made);
+  nb.pages.splice(i + 1, 0, ...list.map(d => d.id));
+  for (const pg of made) { pagesEl.insertBefore(pg.el, ref); renderItems(pg); }
   applyZoom(z);
-  await db.put('pages', d);
-  markDirty(pg);
-  scroller.scrollTo({ top: pg.el.offsetTop - GAP * z, behavior: 'smooth' });
-  toast(`Đã thêm trang ${i + 2}`);
+  await db.putMany('pages', list);
+  nb.updated = Date.now(); await db.put('notebooks', nb);
+  scroller.scrollTo({ top: made[0].el.offsetTop - GAP * z, behavior: 'smooth' });
+  updPageInfo();
+  return i + 2;
 }
+async function addPage() {
+  const src = pages[curIndex()];
+  const paper = src && !src.d.bg ? src.d.paper : nb.paper;
+  const n = await insertPages([{ id: uid(), nb: nb.id, paper: { ...paper }, strokes: [], items: [] }]);
+  toast(`Đã thêm trang ${n}`);
+}
+async function insertFiles() {
+  const files = await pickFiles();
+  if (!files.length) return;
+  toast('Đang mở file…');
+  try {
+    const { pages: list, fileIds } = await importFiles(files, nb.id, n => toast(`Đang mở file… ${n} trang`));
+    if (!list.length) { toast('Chỉ mở được file PDF hoặc ảnh'); return; }
+    nb.files = (nb.files || []).concat(fileIds);
+    const n = await insertPages(list);
+    toast(`Đã chèn ${list.length} trang từ trang ${n}`);
+  } catch (err) {
+    console.error(err);
+    toast('Không mở được file. Lần đầu mở PDF cần có mạng');
+  }
+}
+
+/* ---------------- vật thể: giấy note, ô chữ, bảng ---------------- */
+// Vị trí giữa màn hình, tính theo toạ độ trang đang xem
+function spot(w, h) {
+  const pg = pages[curIndex()];
+  const pr = pg.el.getBoundingClientRect(), sr = scroller.getBoundingClientRect();
+  const x = (sr.left + sr.width / 2 - pr.left) / z - w / 2, y = (sr.top + sr.height / 2 - pr.top) / z - h / 2;
+  return { pg, x: clamp(x, 8, Math.max(8, pg.W - w - 8)), y: clamp(y, 8, Math.max(8, pg.H - h - 8)) };
+}
+function addNote() {
+  const { pg, x, y } = spot(240, 220);
+  addItem(pg, { id: uid(), type: 'note', x, y, w: 240, h: 220, c: NOTE_COLORS[0], icon: randomIcon(), open: true, strokes: [] });
+  toast('Viết vào giấy note; bấm – để thu gọn');
+}
+function addText() {
+  const tool = pouch.current();
+  const c = tool.t === 'pen' || tool.t === 'line' ? tool.c : '#1f2430';
+  const { pg, x, y } = spot(360, 40);
+  addItem(pg, { id: uid(), type: 'text', x, y, w: 360, fs: 18, c, text: '' });
+}
+async function addTable() {
+  const v = await modal({
+    title: 'Chèn bảng', ok: 'Chèn bảng',
+    body: `<div class="steps"><label class="field"><span>Số hàng</span><input type="number" id="tR" min="1" max="20" value="3" inputmode="numeric"></label>
+<label class="field"><span>Số cột</span><input type="number" id="tC" min="1" max="10" value="3" inputmode="numeric"></label></div>`,
+    bind: b => () => [clamp(+b.querySelector('#tR').value || 3, 1, 20), clamp(+b.querySelector('#tC').value || 3, 1, 10)],
+  });
+  if (!v) return;
+  const [R, K] = v, cw = Math.min(140, Math.floor((PAGE_W - 120) / K)), rh = 44;
+  const { pg, x, y } = spot(cw * K, rh * R);
+  addItem(pg, { id: uid(), type: 'table', x, y, c: '#5b6270', cols: Array(K).fill(cw), rows: Array(R).fill(rh) });
+  toast('Viết thẳng vào ô. Chạm nút ⠿ để thêm hàng, cột');
+}
+
+initItems({
+  z: () => z, dpr: () => dpr, pageOf: el => byEl.get(el.closest('.page')),
+  markDirty, pushUndo,
+});
 
 async function deletePage() {
   if (pages.length < 2) { toast('Sổ cần ít nhất 1 trang'); return; }
@@ -488,7 +605,19 @@ async function deletePage() {
 $('back').onclick = exit;
 $('undo').onclick = undo;
 $('redo').onclick = redo;
-$('addPage').onclick = addPage;
+$('addPage').onclick = e => {
+  if (justClosed('add')) return;
+  pop(e.currentTarget, `<div class="menu"><button data-m="blank">Trang giấy trắng</button><button data-m="file">Chèn PDF hoặc ảnh…</button></div>`, el => {
+    el.onclick = ev => {
+      const m = ev.target.closest('[data-m]')?.dataset.m; if (!m) return;
+      closePop();
+      if (m === 'blank') addPage(); else insertFiles();
+    };
+  }, 'add');
+};
+$('noteBtn').onclick = addNote;
+$('textBtn').onclick = addText;
+$('tableBtn').onclick = addTable;
 
 $('paperBtn').onclick = e => {
   if (justClosed('paper')) return;
@@ -543,7 +672,7 @@ export async function loadPrefs() {
 }
 
 document.addEventListener('keydown', e => {
-  if ($('editor').hidden || !$('modal').hidden || e.target.tagName === 'INPUT') return;
+  if ($('editor').hidden || !$('modal').hidden || e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
   const mod = e.ctrlKey || e.metaKey;
   if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? redo() : undo(); }
   else if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); }

@@ -1,5 +1,6 @@
 // Lưu trữ cục bộ bằng IndexedDB: thư mục, sổ, trang, cài đặt
-const NAME = 'sotay', VER = 1, STORES = ['folders', 'notebooks', 'pages', 'settings'];
+// v2: thêm kho 'files' chứa file PDF và ảnh gốc
+const NAME = 'sotay', VER = 2, STORES = ['folders', 'notebooks', 'pages', 'settings', 'files'];
 let dbp = null;
 
 function open() {

@@ -23,6 +23,7 @@
     <div class="crumbs" id="crumbs">Sổ tay</div>
     <div class="acts">
       <button class="btn" id="newFolder">Thư mục mới</button>
+      <button class="btn" id="importBtn">Mở PDF, ảnh</button>
       <button class="btn pri" id="newNb">Sổ mới</button>
     </div>
   </header>
@@ -44,12 +45,17 @@
     <div class="grp" id="pens"></div>
     <div class="grp" id="erasers"></div>
     <div class="grp">
+      <button class="t" id="noteBtn" aria-label="Ghim giấy note" title="Ghim giấy note"><svg class="i" viewBox="0 0 24 24"><path d="M5 4h14v10l-6 6H5z"/><path d="M13 20v-6h6"/><path d="M9 3v3M15 3v3"/></svg></button>
+      <button class="t" id="textBtn" aria-label="Ô chữ gõ phím" title="Ô chữ gõ phím"><svg class="i" viewBox="0 0 24 24"><path d="M5 6V4.5h14V6M12 4.5v15M9 19.5h6"/></svg></button>
+      <button class="t" id="tableBtn" aria-label="Chèn bảng" title="Chèn bảng"><svg class="i" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="1.5"/><path d="M3.5 9.5h17M3.5 14.5h17M9.5 4.5v15M15 4.5v15"/></svg></button>
+    </div>
+    <div class="grp">
       <button class="t" id="undo" aria-label="Hoàn tác" title="Hoàn tác (chạm 2 ngón)"><svg class="i" viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg></button>
       <button class="t" id="redo" aria-label="Làm lại" title="Làm lại"><svg class="i" viewBox="0 0 24 24"><path d="m15 14 5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/></svg></button>
     </div>
     <div class="grp end">
       <span class="pg" id="pgInfo">1 / 1</span>
-      <button class="t" id="addPage" aria-label="Thêm trang" title="Thêm trang sau trang này"><svg class="i" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6z"/><path d="M12 10v7M8.5 13.5h7"/></svg></button>
+      <button class="t" id="addPage" aria-label="Thêm trang hoặc chèn PDF, ảnh" title="Thêm trang hoặc chèn PDF, ảnh"><svg class="i" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6z"/><path d="M12 10v7M8.5 13.5h7"/></svg></button>
       <button class="t" id="paperBtn" aria-label="Mẫu giấy" title="Mẫu giấy"><svg class="i" viewBox="0 0 24 24"><path d="M5 3h14v18H5z"/><path d="M5 8h14M5 12h14M5 16h14M9 3v18"/></svg></button>
       <button class="t" id="moreBtn" aria-label="Thêm tùy chọn" title="Thêm tùy chọn"><svg class="i" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/></svg></button>
     </div>

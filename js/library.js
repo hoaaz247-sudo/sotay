@@ -2,6 +2,7 @@
 import { $, uid, esc, toast, modal, pop, closePop, fmtDate, justClosed } from './util.js';
 import { db } from './db.js';
 import { DEFAULT_PAPER, paperHTML, bindPaper, paperStyle } from './paper.js';
+import { importFiles, pickFiles } from './files.js';
 
 export const COVERS = ['#2451d6', '#0b84c6', '#0f8a5f', '#5a9a1e', '#c9a100', '#e0700f', '#d6283f', '#e0447c', '#7a3fe0', '#5b6270', '#1f2430', '#8a5a3c'];
 const MORE = '<svg class="i" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/></svg>';
@@ -13,6 +14,7 @@ export async function initLibrary(onOpen) {
   openCb = onOpen;
   $('newNb').onclick = newNotebook;
   $('newFolder').onclick = newFolder;
+  $('importBtn').onclick = importNotebook;
   $('crumbs').onclick = e => { if (e.target.closest('[data-root]')) { cur = null; render(); } };
   $('grid').onclick = onGrid;
   await refresh();
@@ -89,6 +91,29 @@ async function newNotebook() {
   openCb(nb);
 }
 
+// Mở PDF / ảnh thành một sổ mới: mỗi trang PDF, mỗi ảnh là một trang để ghi chú lên
+async function importNotebook() {
+  const files = await pickFiles();
+  if (!files.length) return;
+  const now = Date.now();
+  const nb = { id: uid(), name: files[0].name.replace(/\.[^.]+$/, '') || 'Tài liệu', color: COVERS[nbs.length % COVERS.length],
+    folderId: cur, paper: { ...DEFAULT_PAPER }, pages: [], files: [], created: now, updated: now };
+  toast('Đang mở file…');
+  try {
+    const { pages, fileIds } = await importFiles(files, nb.id, n => toast(`Đang mở file… ${n} trang`));
+    if (!pages.length) { toast('Chỉ mở được file PDF hoặc ảnh'); return; }
+    nb.pages = pages.map(p => p.id); nb.files = fileIds;
+    await db.putMany('pages', pages);
+    await db.put('notebooks', nb);
+    nbs.push(nb); render();
+    toast(`Đã mở ${pages.length} trang`);
+    openCb(nb);
+  } catch (err) {
+    console.error(err);
+    toast('Không mở được file. Lần đầu mở PDF cần có mạng');
+  }
+}
+
 async function newFolder() {
   let color = COVERS[folders.length % COVERS.length];
   const v = await modal({
@@ -136,6 +161,7 @@ ${others.map(f => `<button data-m="mv:${f.id}">Chuyển vào “${esc(f.name)}�
         const ok = await modal({ title: `Xóa sổ “${nb.name}”?`, body: `<p>Sổ có ${nb.pages.length} trang. Xóa rồi thì không lấy lại được.</p>`, ok: 'Xóa sổ', danger: true });
         if (!ok) return;
         await db.delMany('pages', nb.pages);
+        if (nb.files && nb.files.length) await db.delMany('files', nb.files);
         await db.del('notebooks', nb.id);
         nbs = nbs.filter(x => x !== nb); render(); toast('Đã xóa sổ');
       }
