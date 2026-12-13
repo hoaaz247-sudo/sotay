@@ -51,10 +51,14 @@ export const lastClosed = { key: null, t: 0 };
 export function pop(anchor, html, bind, key = null) {
   closePop();
   const p = $('pop');
-  p.innerHTML = html;
+  // Mỗi lần mở là một khung con mới: bộ nghe sự kiện của lần mở trước không còn sót lại
+  p.innerHTML = '';
+  const box = document.createElement('div');
+  box.innerHTML = html;
+  p.appendChild(box);
   p.hidden = false;
   place(p, anchor);
-  if (bind) bind(p);
+  if (bind) bind(box);
   // Chỉ đóng khi chạm thật sự nằm ngoài khung (tính theo toạ độ, không theo phần tử đích)
   const out = e => {
     if (p.contains(e.target)) return;
