@@ -228,7 +228,8 @@ scroller.addEventListener('pointerdown', e => {
   if (prefs.view || e.button > 0 || act) return;
   // Kéo vùng đã chọn (bằng bút hay ngón tay đều được)
   if (sel && e.target.closest('.lsel')) { startMove(e); return; }
-  if (e.pointerType === 'touch' && (!prefs.fingerDraw || gest.pts.size > 1)) return;
+  if (e.pointerType === 'touch' && (!fingerWrites() || gest.pts.size > 1)) return;
+  if (pouch.current().t === 'hand') { startHand(e); return; }
   const el = e.target.closest('.page'); if (!el) return;
   const pg = byEl.get(el); if (!pg) return;
   if (document.activeElement && document.activeElement.tagName === 'TEXTAREA') document.activeElement.blur();
@@ -260,6 +261,7 @@ scroller.addEventListener('pointermove', e => {
   if (!act || e.pointerId !== act.id) return;
   if (act.mode === 'move') { moveSel(e); return; }
   if (act.mode === 'text') { moveText(e); return; }
+  if (act.mode === 'hand') { moveHand(e); return; }
   const list = (e.getCoalescedEvents && e.getCoalescedEvents()) || [];
   const pr = act.pr;
   for (const ev of (list.length ? list : [e])) addPt((ev.clientX - pr.left) / z, (ev.clientY - pr.top) / z);
@@ -329,6 +331,7 @@ function end(e) {
   clearPred(); clearCtx(lx); clearCtx(px); pb = null;
   if (a.mode === 'move') { endMove(a); return; }
   if (a.mode === 'text') { endText(a); return; }
+  if (a.mode === 'hand') { if (performance.now() - a.lt < 80) startMomentum(a.vx, a.vy); return; }
   const { surf, s } = a, pg = surf.pg, cx = surf.cx;
   if (s.t === 'lasso') { lx.setLineDash([]); endLasso(surf, s.p); return; }
   if (cx) cx.globalCompositeOperation = 'source-over';
@@ -344,12 +347,31 @@ function end(e) {
 scroller.addEventListener('pointerup', end);
 scroller.addEventListener('pointercancel', end);
 
+// Ngón tay có viết/chọn không: chế độ Chọn chữ thì luôn có, Con trỏ thì không bao giờ
+function fingerWrites() { const t = pouch.current().t; return t === 'textsel' || (prefs.fingerDraw && t !== 'hand'); }
+
+// Con trỏ: bút (hoặc chuột) kéo để cuộn trang, không viết
+function startHand(e) {
+  closePop(); stopMomentum(); hidePaste();
+  if (e.pointerType === 'pen') { penActive = true; palmFromPen(); }
+  act = { id: e.pointerId, type: e.pointerType, mode: 'hand', lx: e.clientX, ly: e.clientY, lt: performance.now(), vx: 0, vy: 0 };
+  try { scroller.setPointerCapture(e.pointerId); } catch (_) { /* không sao */ }
+}
+function moveHand(e) {
+  const a = act, now = performance.now();
+  const dx = e.clientX - a.lx, dy = e.clientY - a.ly, dt = Math.max(1, now - a.lt);
+  scroller.scrollLeft -= dx; scroller.scrollTop -= dy;
+  a.vx = 0.7 * (dx / dt) + 0.3 * a.vx; a.vy = 0.7 * (dy / dt) + 0.3 * a.vy;
+  a.lx = e.clientX; a.ly = e.clientY; a.lt = now;
+}
+
 function cancelStroke() {
   if (!act) return;
   const a = act; act = null;
   clearTimeout(a.holdT);
   clearCtx(lx); clearCtx(px); pb = null; lx.setLineDash([]);
   if (a.mode === 'text') { clearSel(); return; }
+  if (a.mode === 'hand') return;
   if (a.mode === 'move') { a.surf.render(); if (selEl) { selEl.style.transform = ''; selEl.classList.remove('moving'); } return; }
   if (a.s.t === 'erase' || a.s.t === 'eraseS') { a.surf.owner.strokes = a.before; a.surf.render(); }
 }
@@ -563,6 +585,12 @@ function drawText(t, withBar) {
   }
   tselEl.innerHTML = html;
   const bar = tselEl.querySelector('.tbar2');
+  if (bar) {
+    // Không để thanh nút tràn ra ngoài mép màn hình
+    const vr = scroller.getBoundingClientRect(), br = bar.getBoundingClientRect();
+    const dx = br.left < vr.left + 6 ? vr.left + 6 - br.left : br.right > vr.right - 6 ? vr.right - 6 - br.right : 0;
+    if (dx) bar.style.marginLeft = dx + 'px';
+  }
   if (bar) bar.onclick = ev => { const k = ev.target.closest('[data-t]')?.dataset.t; if (k) textAction(k); };
 }
 function clearText() { tsel = null; if (tselEl) { tselEl.remove(); tselEl = null; } }
@@ -629,7 +657,7 @@ scroller.addEventListener('touchstart', e => {
   stopMomentum();
   gest.max = Math.max(gest.max, n);
   if (n >= 2) { if (act && act.type === 'touch') cancelStroke(); if (gest.mode !== 'pinch') gest.pinching = false; startPinch(); }
-  else if (!prefs.fingerDraw) startPan(now);
+  else if (!fingerWrites()) startPan(now);
 }, { passive: false });
 
 function two() { const [a, b] = [...gest.pts.values()]; return [a, b]; }
@@ -691,7 +719,7 @@ function touchEnd(e) {
     gest.mode = null; gest.max = 0; gest.panning = false; gest.pinching = false; gest.s0 = null;
   } else if (n === 1 && gest.mode === 'pinch') {
     settle();
-    if (!prefs.fingerDraw) startPan(now); else gest.mode = null;
+    if (!fingerWrites()) startPan(now); else gest.mode = null;
   } else if (n >= 2) startPinch();
 }
 scroller.addEventListener('touchend', touchEnd);
