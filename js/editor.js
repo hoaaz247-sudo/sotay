@@ -8,6 +8,8 @@ import { pouch } from './pouch.js';
 import { paperHTML, bindPaper, paperStyle } from './paper.js';
 import { initItems, renderItems, resizeNotes, noteSurface, addItem, NOTE_COLORS, NOTE_HEAD, randomIcon } from './items.js';
 import { getDoc, closeDocs, fileURL, importFiles, pickFiles } from './files.js';
+import { loadWords, hitWord, rangeText, lineRects, question } from './textsel.js';
+import { ai } from './ai.js';
 
 const scroller = $('scroller'), pagesEl = $('pages'), vp = $('viewport'), live = $('live'), pred = $('pred');
 const lx = live.getContext('2d', { desynchronized: true });
@@ -235,6 +237,7 @@ scroller.addEventListener('pointerdown', e => {
   ensureCanvas(pg);
   const tool = pouch.current();
   if (tool.t === 'lasso') { startLasso(e, pg); return; }
+  if (tool.t === 'textsel') { startText(e, pg); return; }
   const body = e.target.closest('.nbody');
   if (body && !body.isConnected) return;
   const surf = body ? noteSurface(pg, body) : pageSurface(pg);
@@ -256,6 +259,7 @@ scroller.addEventListener('pointerdown', e => {
 scroller.addEventListener('pointermove', e => {
   if (!act || e.pointerId !== act.id) return;
   if (act.mode === 'move') { moveSel(e); return; }
+  if (act.mode === 'text') { moveText(e); return; }
   const list = (e.getCoalescedEvents && e.getCoalescedEvents()) || [];
   const pr = act.pr;
   for (const ev of (list.length ? list : [e])) addPt((ev.clientX - pr.left) / z, (ev.clientY - pr.top) / z);
@@ -324,6 +328,7 @@ function end(e) {
   if (a.type === 'pen') { penActive = false; penUp = performance.now(); }
   clearPred(); clearCtx(lx); clearCtx(px); pb = null;
   if (a.mode === 'move') { endMove(a); return; }
+  if (a.mode === 'text') { endText(a); return; }
   const { surf, s } = a, pg = surf.pg, cx = surf.cx;
   if (s.t === 'lasso') { lx.setLineDash([]); endLasso(surf, s.p); return; }
   if (cx) cx.globalCompositeOperation = 'source-over';
@@ -344,6 +349,7 @@ function cancelStroke() {
   const a = act; act = null;
   clearTimeout(a.holdT);
   clearCtx(lx); clearCtx(px); pb = null; lx.setLineDash([]);
+  if (a.mode === 'text') { clearSel(); return; }
   if (a.mode === 'move') { a.surf.render(); if (selEl) { selEl.style.transform = ''; selEl.classList.remove('moving'); } return; }
   if (a.s.t === 'erase' || a.s.t === 'eraseS') { a.surf.owner.strokes = a.before; a.surf.render(); }
 }
@@ -424,7 +430,7 @@ function showSel() {
   };
   sel.surf.el.appendChild(selEl);
 }
-function clearSel() { sel = null; if (selEl) { selEl.remove(); selEl = null; } }
+function clearSel() { sel = null; if (selEl) { selEl.remove(); selEl = null; } clearText(); }
 function makeClip() {
   const list = selList();
   return { strokes: JSON.parse(JSON.stringify(list)), b: bboxOf(list.filter(s => s.t !== 'erase')) };
@@ -498,7 +504,97 @@ function endMove(a) {
   surf.render(); markDirty(surf.pg);
   sel.set = moved; showSel();
 }
-pouch.onSel = () => { clearSel(); hidePaste(); };
+pouch.onSel = () => {
+  clearSel(); hidePaste();
+  // Chọn công cụ chọn chữ: đọc sẵn chữ của các trang PDF đang hiện để quét bút không phải chờ
+  if (pouch.current().t === 'textsel') for (const pg of pages) if (pg.cv && pg.d.bg && pg.d.bg.kind === 'pdf') loadWords(pg);
+};
+
+/* ---------------- chọn chữ trên trang PDF ---------------- */
+let tsel = null, tselEl = null;
+
+function startText(e, pg) {
+  if (!pg.d.bg || pg.d.bg.kind !== 'pdf') { toast('Chỉ chọn được chữ trên trang PDF'); return; }
+  const pr = pg.el.getBoundingClientRect();
+  const t = act = { id: e.pointerId, type: e.pointerType, mode: 'text', surf: pageSurface(pg), pg, pr, words: null, pts: [], s0: -1, a: -1, b: -1, ended: false };
+  try { scroller.setPointerCapture(e.pointerId); } catch (_) { /* không sao */ }
+  t.pts.push([(e.clientX - pr.left) / z, (e.clientY - pr.top) / z]);
+  loadWords(pg).then(w => {
+    t.words = w;
+    if (!w.length) { toast('Trang PDF này là ảnh chụp, không có lớp chữ để chọn'); return; }
+    for (const [x, y] of t.pts) textAt(t, x, y);
+    if (t.ended) endText(t); else drawText(t, false);
+  });
+}
+function textAt(t, x, y) {
+  const i = hitWord(t.words, x, y, 6);
+  if (i < 0) return;
+  if (t.s0 < 0) t.s0 = i;
+  t.a = Math.min(t.s0, i); t.b = Math.max(t.s0, i);
+}
+let tq = 0;
+function moveText(e) {
+  const t = act, x = (e.clientX - t.pr.left) / z, y = (e.clientY - t.pr.top) / z;
+  if (!t.words) { t.pts.push([x, y]); return; }
+  textAt(t, x, y);
+  if (!tq) tq = requestAnimationFrame(() => { tq = 0; if (act === t) drawText(t, false); });
+}
+function endText(t) {
+  if (!t.words) { t.ended = true; return; }
+  if (!t.words.length) return;
+  if (t.a < 0) { clearText(); return; }
+  tsel = { pg: t.pg, words: t.words, a: t.a, b: t.b, text: rangeText(t.words, t.a, t.b) };
+  drawText(t, true);
+}
+function drawText(t, withBar) {
+  if (t.a < 0) return;
+  if (!tselEl || tselEl.parentNode !== t.pg.el) { if (tselEl) tselEl.remove(); tselEl = document.createElement('div'); tselEl.className = 'tsel'; t.pg.el.appendChild(tselEl); }
+  const rs = lineRects(t.words, t.a, t.b);
+  let html = rs.map(r => `<div class="tr" style="--x:${r.x0 - 1};--y:${r.y0};--w:${r.x1 - r.x0 + 2};--h:${r.y1 - r.y0}"></div>`).join('');
+  if (withBar) {
+    const f = rs[0], l = rs[rs.length - 1];
+    const below = f.y0 * z < 70;
+    const bx = clamp((Math.min(...rs.map(r => r.x0)) + Math.max(...rs.map(r => r.x1))) / 2, 170 / z, t.pg.W - 170 / z);
+    const by = below ? l.y1 : f.y0;
+    const n = tsel.text.split(/\s+/).length;
+    html += `<div class="tbar2 ui ${below ? 'below' : ''}" style="--x:${bx};--y:${by}">
+<button data-t="copy">Sao chép</button><button data-t="hl">Tô sáng</button><button data-t="ai" class="pri">Hỏi AI</button>
+<button data-t="gg">Google</button><button data-t="tr">Dịch</button><button data-t="pm">PubMed</button><span>${n} từ</span></div>`;
+  }
+  tselEl.innerHTML = html;
+  const bar = tselEl.querySelector('.tbar2');
+  if (bar) bar.onclick = ev => { const k = ev.target.closest('[data-t]')?.dataset.t; if (k) textAction(k); };
+}
+function clearText() { tsel = null; if (tselEl) { tselEl.remove(); tselEl = null; } }
+
+const openURL = u => window.open(u, '_blank', 'noopener');
+async function textAction(k) {
+  if (!tsel) return;
+  const { pg, words, a, b, text } = tsel, q = encodeURIComponent;
+  if (k === 'copy') {
+    try { await navigator.clipboard.writeText(text); }
+    catch (_) {
+      const ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta); ta.select();
+      try { document.execCommand('copy'); } catch (__) { /* bỏ qua */ } ta.remove();
+    }
+    toast('Đã sao chép chữ'); clearSel();
+  } else if (k === 'hl') {
+    const c = pouch.hlColor();
+    const add = lineRects(words, a, b).map(r => {
+      const w = (r.y1 - r.y0) * 0.95, yc = (r.y0 + r.y1) / 2;
+      const x0 = r.x0 + w * 0.4, x1 = Math.max(x0, r.x1 - w * 0.4);
+      return { t: 'hl', c, w: Math.round(w * 10) / 10, p: roundPts([x0, yc, x1, yc]) };
+    });
+    pushUndo({ pg, owner: pg.d, key: 'strokes', before: pg.d.strokes });
+    pg.d.strokes = pg.d.strokes.concat(add);
+    renderPage(pg); markDirty(pg); clearSel();
+  } else if (k === 'ai') {
+    const ctx = rangeText(words, Math.max(0, a - 40), Math.min(words.length - 1, b + 40));
+    ai.ask(text, ctx);
+  } else if (k === 'gg') openURL('https://www.google.com/search?q=' + q(question(text)));
+  else if (k === 'tr') openURL(`https://translate.google.com/?sl=auto&tl=vi&op=translate&text=${q(text.slice(0, 4000))}`);
+  else if (k === 'pm') openURL('https://pubmed.ncbi.nlm.nih.gov/?term=' + q(text.slice(0, 300)));
+}
 
 /* ---------------- ngón tay: cuộn, phóng to, chạm 2 ngón hoàn tác ---------------- */
 const gest = { pts: new Map(), palm: new Set(), mode: null, max: 0, t0: 0, moved: false, panning: false, s0: null };
@@ -816,7 +912,8 @@ $('moreBtn').onclick = e => {
   if (justClosed('more')) return;
   const on = v => v ? 'Bật' : 'Tắt';
   pop(e.currentTarget, `<div class="menu">
-<button data-m="view">Chế độ xem <small>ẩn thanh bút</small></button><hr>
+<button data-m="view">Chế độ xem <small>ẩn thanh bút</small></button>
+<button data-m="ai">Hỏi AI <small>cửa sổ nổi</small></button><hr>
 <button data-m="fit">Vừa khít chiều ngang</button>
 <button data-m="zin">Phóng to <small>${Math.round(z * 100)}%</small></button>
 <button data-m="zout">Thu nhỏ</button><hr>
@@ -830,6 +927,7 @@ $('moreBtn').onclick = e => {
       const m = ev.target.closest('[data-m]')?.dataset.m; if (!m) return;
       closePop();
       if (m === 'view') setView(true);
+      else if (m === 'ai') ai.open();
       else if (m === 'fit') { fit = true; zoomTo(fitZoom()); }
       else if (m === 'zin') { fit = false; zoomTo(clamp(z * 1.25, ZMIN, ZMAX)); }
       else if (m === 'zout') { fit = false; zoomTo(clamp(z / 1.25, ZMIN, ZMAX)); }

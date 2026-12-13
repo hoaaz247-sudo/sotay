@@ -1,8 +1,8 @@
 ﻿// Cho app mở được khi không có mạng: lấy bản mới khi có mạng, dùng bản đã lưu khi mất mạng
-const V = 'sotay-v9';
+const V = 'sotay-v10';
 const ASSETS = ['./', 'index.html', 'app.css', 'manifest.webmanifest',
   'js/main.js', 'js/util.js', 'js/db.js', 'js/ink.js', 'js/shapes.js', 'js/paper.js', 'js/pouch.js', 'js/library.js', 'js/editor.js',
-  'js/items.js', 'js/files.js', 'js/export.js', 'js/sync.js', 'js/config.js',
+  'js/items.js', 'js/files.js', 'js/export.js', 'js/sync.js', 'js/config.js', 'js/textsel.js', 'js/ai.js',
   'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png'];
 
 self.addEventListener('install', e => {
